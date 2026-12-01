@@ -53,7 +53,7 @@ python -m verification.cli --data .data evaluate "$task" .state/pack/submission.
 
 `manifests/programbench.json` 保存 SDK 版本、测试数据集、快照提交和镜像标签。每个任务的校验信息按需写入 `.data/metadata/<SDK版本>/<快照提交>/<任务ID>.json`，测试归档位于 `.data/blobs/<任务ID>/tests/`。
 
-升级旧部署后，先用 `prepare` 为用到的任务补齐元数据。已有归档通过官方哈希校验后直接复用。将完整 `.data` 复制到资源卷，之后可使用 `prepare "$task" --cache-only` 检查缓存，并在断网环境评测。离线首次使用需要预先复制已准备好的元数据和归档。
+首次部署时，为需要评测的任务执行 `prepare`，再将完整 `.data` 复制到资源卷。资源准备完成后，Issue 用户直接发出评测请求即可。`prepare "$task" --cache-only` 可用于检查已有缓存；离线部署需要预先复制已准备好的元数据和归档。
 
 `pack` 归档 Git 中已提交的文件。可选 `--commit <完整提交 SHA>` 和 `--source-dir <目录>`。已有 `compile.sh` 会保留。常见 Make、CMake、configure、Go 和锁定的 Cargo 项目可以从构建声明生成 `compile.sh`。构建需要在任务镜像中产出可执行的 `./executable`。独立打包时会验证一次断网构建。
 
@@ -61,7 +61,7 @@ python -m verification.cli --data .data evaluate "$task" .state/pack/submission.
 
 在 DevStar Agent Team 中为目标仓库启动逻辑 Agent 实例。模板适配 #536 的 `agent-task/v1`，使用 `one-shot` 模式处理一次委托，并用事件下发的 Bot 凭据回帖。
 
-选择允许控制器连接 Docker Engine 的 Linux 运行节点，在该 Engine 中构建镜像。容器配置和注册入口位于 `.devstar/`。
+接入 DevStar 前，部署者需要在 Agent 实际运行的 Linux 节点准备控制器镜像、Docker Engine 连接及两个持久化卷。平台需允许 `.devstar/devcontainer.json` 中声明的挂载。该文件默认使用预先构建的镜像 `program-verification-evaluator:local-v1`。容器配置和注册入口位于 `.devstar/`。
 
 ```bash
 docker build -f .devstar/Dockerfile -t program-verification-evaluator:local-v1 .
