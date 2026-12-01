@@ -37,9 +37,9 @@ flowchart TD
 
 官方入口首次使用时加载固定版本 SDK 的任务记录，读取镜像、有效分支与测试名称，并排除缺少完整源码提交的示例记录。通用 CLI 生成、复测及在线状态查询可独立于 SDK 任务加载。
 
-联网 `prepare` 从固定 Hugging Face 快照查询所选任务的归档元数据。LFS 文件使用官方 SHA-256，普通 Git 文件使用包含 blob 头的 Git SHA-1。每个任务的元数据包含版本来源、SDK 任务信息、分支大小与校验值，原子写入 `metadata/<SDK版本>/<快照提交>/<任务ID>.json`。随后校验已有归档，按需补齐缺失或损坏的文件。下载与校验成功后再原子发布归档。
+首次评测或打包请求自动从固定 Hugging Face 快照查询所选任务的归档元数据。LFS 文件使用官方 SHA-256，普通 Git 文件使用包含 blob 头的 Git SHA-1。每个任务的元数据包含版本来源、SDK 任务信息、分支大小与校验值，原子写入 `metadata/<SDK版本>/<快照提交>/<任务ID>.json`。随后校验已有归档，按需补齐缺失或损坏的文件。下载与校验成功后再原子发布归档。
 
-评测阶段仅读取缓存，并复核版本、任务、分支集合和文件校验值。结果记录测试快照及任务元数据文件的 SHA-256。`--cache-only` 需要已有有效元数据，首次部署时由部署者联网 `prepare` 准备。将元数据和归档一起迁移即可离线使用。
+评测阶段仅读取缓存，并复核版本、任务、分支集合和文件校验值。结果记录测试快照及任务元数据文件的 SHA-256。CLI 的 `prepare` 可以主动预热缓存，`--cache-only` 检查完整资源是否就绪。常规 Issue 请求自动完成准备。将元数据、归档、锁定依赖缓存和所需镜像一起迁移即可离线使用。
 
 升级官方任务范围时，同步更新 SDK 依赖版本和版本配置中的测试快照，并验证新任务资源。自建仓库继续使用自身收录的套件与评测规格。
 
@@ -55,10 +55,10 @@ flowchart TD
 
 | 路径 | 职责 |
 | --- | --- |
-| `.devstar/` | Agent Card、仓库级订阅、启动脚本、控制器和 C/C++ 构建镜像，以及 DevStar CI。 |
+| `.devstar/` | Agent Card、仓库级订阅、启动脚本、控制器和通用构建镜像，以及 DevStar CI。 |
 | `verification/devstar.py`、`runtime.py`、`issue.py`、`repository.py` | DevStar 事件、凭据和作用域、请求解析、固定提交抓取以及一次最终回写。 |
 | `verification/source.py`、`submission.py`、`cli.py` | 归档检查、构建入口发现与注入、提交包构建验证、命令行入口。 |
-| `verification/catalog.py`、`official.py`、`worker.py`、`docker_io.py` | 官方目录、数据校验、SDK 调用、镜像与运行证据。 |
+| `verification/catalog.py`、`resources.py`、`official.py`、`worker.py`、`docker_io.py` | 官方目录、数据校验、SDK 调用、镜像与运行证据。 |
 | `verification/repository_*.py`、`sandbox.py`、`probe_worker.py`、`suites.py` | 构建探测、测试输入生成、行为观测、筛选、套件封存和复测。 |
 | `manifests/programbench.json` | SDK 版本、官方数据集、固定快照与镜像标签，共四项配置。 |
 | `tests/`、`.github/workflows/` | 独立的合成测试夹具、回归测试与 GitHub CI。 |
@@ -69,32 +69,16 @@ flowchart TD
 
 ## 部署和数据
 
-- 在 DevStar Agent Team 添加 Agent Repository，填写包含本实现的 Git 地址和分支。选择订阅事件，在目标仓库以仓库级作用域启动实例。先在普通 Issue 运行 `@evaluate-agent /status`，确认 Agent 能收到事件并回写。
-- 控制器需要连接 Runner 的 Docker Engine。官方 SDK 使用 Linux/amd64 任务镜像，通用构建和探测使用低权限的临时容器与卷。DevStar 实例凭据和模型密钥由控制器持有。
-- 官方用例从固定 Hugging Face 快照下载。固定版本 SDK 解析得到 200 项有效任务，实际评测前按需准备目标任务元数据、镜像、测试归档和离线依赖。个别任务如需额外依赖或网络，需由部署方准备并验证运行环境。
-- `VE_DATA_DIR` 指向只读资源卷。可以在卷中配置 `image-pins.json`，将任务 ID 映射到官方同名镜像的 `@sha256` 引用。某些测试依赖可选的离线 Python wheel，按 `requirements-eval.lock.txt` 下载到数据目录的 `wheels/`。
-- `VE_STATE_DIR` 指向可写状态卷。每个事件写入 `repositories/<仓库 ID>/issue-<编号>/run-<事件 ID>/`，其中包括运行计划、报告、归档或生成套件。重复投递复用保存的结果。持久化此卷可在 Agent 重启后继续同一 Issue 的套件。
-- PyPI、容器镜像仓库和 Hugging Face 资源可以在联网主机准备。生成容器需要镜像内可离线使用的工具链与依赖。C/C++ 需要 Make 或 CMake、GCC/gcov 和系统开发库，Go 需要 vendored 依赖或镜像内模块缓存，Rust 需要与编译器版本对应的 LLVM 覆盖率工具及锁定的可用依赖。
-
-下面的命令把由 `prepare` 生成的本地目录复制入只读资源卷。复制操作在初始化时使用可写的临时容器。使用远程 Docker Engine 时，源目录需要在该 Engine 的宿主机可见。
-
-```bash
-docker pull python:3.12-slim
-docker run --rm --network none \
-  --mount "type=bind,src=$PWD/.data,dst=/seed,readonly" \
-  --mount type=volume,src=program-verification-data,dst=/cache \
-  python:3.12-slim sh -ec 'cp -a /seed/. /cache/'
-```
-
-需要这些离线 wheel 时，可在初始化卷前将锁定依赖下载到 `.data/wheels/`。
-
-```bash
-python -m pip download --only-binary=:all: --require-hashes \
-  -r requirements-eval.lock.txt --dest .data/wheels
-```
+- 在 DevStar Agent Team 添加 Agent Repository，填写本实现的 Git 地址和分支。在目标仓库配置模型连接，启用仓库级 Agent 后即可在 Issue 发请求。平台从 Dockerfile 自动构建控制器，Docker 自动创建声明的两个持久化卷。
+- 当前配置使用 Linux Docker 执行节点并挂载 Docker socket。官方 SDK 使用 Linux/amd64 任务镜像，通用构建和探测使用低权限的断网临时容器与卷。平台需要允许模板声明的挂载；Kubernetes 后端尚未验证。DevStar 实例凭据和模型密钥由控制器持有。
+- 首次评测自动拉取缺失任务镜像，从固定快照下载并校验该任务的测试归档，下载 `requirements-eval.lock.txt` 锁定的离线依赖。资源准备过程可以联网，候选构建和评测默认断网。依赖缓存按锁文件哈希分目录，资源下载通过锁与原子发布避免半成品被使用。
+- `VE_DATA_DIR` 指向可写资源卷。可选的 `image-pins.json` 将任务 ID 映射到官方同名镜像的 `@sha256` 引用。未配置时使用版本配置中的官方标签，并在报告记录实际镜像标识。
+- `VE_STATE_DIR` 指向可写状态卷。每个事件写入 `repositories/<仓库 ID>/issue-<编号>/run-<事件 ID>/`，保存计划、报告、归档或生成套件。重复投递复用结果，Agent 重启后可继续同一 Issue 的套件。
+- 生成测试时根据构建配方按需构建 `.devstar/Dockerfile.native` 中的 C/C++、Python、Go 或 Rust 工具链镜像，并以 Dockerfile 哈希区分缓存。目标项目仍需具备离线构建所需的依赖。特殊系统库、vendored 依赖或模块缓存可以通过 `VE_NATIVE_BUILD_IMAGE` 指定自备镜像。
+- `prepare` 是可选的缓存预热与排查入口。完全离线节点需要预先迁移完整资源缓存和镜像；普通联网部署无需用户手工初始化资源卷。
 
 ## 初版提交内容
 
-初版提交包含 Agent 代码、DevStar 配置、官方版本配置、依赖锁、合成单测和使用文档。官方测试归档、实验生成的套件、参考二进制、候选提交包、运行报告、模型凭据以及本地站点地址保存在 Git 以外。团队部署时独立配置资源卷与状态卷。
+初版提交包含 Agent 代码、DevStar 配置、官方版本配置、依赖锁、合成单测和使用文档。官方测试归档、实验生成的套件、参考二进制、候选提交包、运行报告、模型凭据以及本地站点地址保存在 Git 以外。默认配置自动创建资源卷与状态卷。
 
 ProgramBench 任务、评测器和测试数据沿用上游发布的实现。通用 CLI 测试探索、稳定性筛选和套件复测由 Evaluate Agent 实现。[ProgramBench 项目](https://github.com/ProgramBench/ProgramBench) · [锁定的测试快照](https://huggingface.co/datasets/programbench/ProgramBench-Tests/tree/5954a1957b5e0d770ec2c5523506abd212806315)

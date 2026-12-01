@@ -17,6 +17,7 @@ from .issue import issue_command, resolve_plan
 from .repository import Repository, SHA
 from .repository_generation import build_command, generate_repository
 from .sandbox import build_candidate, cleanup
+from .resources import prepare_official
 from .submission import SUBMISSION, stage_repository, validate_submission
 from .suites import REPOSITORY_RUNNER, canonical, read_suite, replay
 
@@ -154,6 +155,8 @@ def evaluate_official(repository, plan, out):
 
 def execute(repository, plan, out, llm):
     action = plan['action']
+    if action in ('evaluate', 'pack'):
+        prepare_official(plan['task'], data_directory(), lambda phase: ACTIVE.update(phase=phase))
     if action == 'evaluate':
         return evaluate_official(repository, plan, out)
     if action == 'pack':

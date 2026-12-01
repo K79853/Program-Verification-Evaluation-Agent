@@ -11,7 +11,7 @@ import re
 import shlex
 import tarfile
 
-from .docker_io import image_info
+from .resources import native_image
 from .repository_boundaries import digit_and_text_boundaries, fractional_operands
 from .probe_worker import normalize_diagnostics
 from .repository_inputs import (character_map_examples, documented_examples, encoded, file_option_examples,
@@ -652,11 +652,11 @@ def repository_suite(accepted, reference, spec):
 def generate_repository(archive, reference, out, llm, notify, *, prior=None, rounds=ROUND_LIMIT):
     recipe, docs, files = discover(archive)
     profiler = coverage_profiler(recipe)
-    if profiler:
-        builder = os.getenv('VE_NATIVE_BUILD_IMAGE', 'program-verification-native-build:local-v1')
-        base = image_info(builder)['Id']
-    else:
+    notify('preparing_build_environment')
+    if not profiler and os.getenv('VE_REPO_IMAGE'):
         base = repo_image()
+    else:
+        base = native_image(recipe, files=files)
     spec = {
         'version': 3, 'profile': REPOSITORY_RUNNER, 'source': reference, 'build': recipe, 'image_id': base,
         'execution': {

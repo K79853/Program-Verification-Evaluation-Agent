@@ -57,12 +57,15 @@ def official_image(task, data_dir):
 @contextmanager
 def wheel_volume(data_dir):
     folder = Path(data_dir) / 'wheels'
+    lock = ROOT / 'requirements-eval.lock.txt'
+    from .catalog import digest
+
+    prepared = folder / digest(lock)
+    if prepared.is_dir():
+        folder = prepared
     if not folder.is_dir() or not any(folder.glob('*.whl')):
         yield None
         return
-    from .catalog import digest
-
-    lock = ROOT / 'requirements-eval.lock.txt'
     expected = set(re.findall(r'sha256:([0-9a-f]{64})', lock.read_text()))
     wheels = sorted(folder.glob('*.whl'))
     if {digest(p) for p in wheels} != expected:

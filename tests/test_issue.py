@@ -221,12 +221,15 @@ class IssueTests(unittest.TestCase):
             with (patch.object(runtime.RUNTIME, 'platform_url', return_value=BASE),
                   patch('verification.runtime.Repository', return_value=repo),
                   patch('verification.runtime.subprocess.run', side_effect=worker) as execute,
-                  patch('verification.runtime.docker', return_value=b'')):
+                  patch('verification.runtime.docker', return_value=b''),
+                  patch('verification.runtime.prepare_official') as prepare):
                 one = runtime.handle(event)
                 repo.default_head.return_value = OTHER
                 two = runtime.handle(event)
                 self.assertEqual(one, two)
                 self.assertEqual(1, execute.call_count)
+                self.assertEqual(1, prepare.call_count)
+                self.assertEqual(TASK, prepare.call_args.args[0])
         self.assertEqual('scored', one['status'])
         self.assertIn('7/8', one['summary'])
         repo.source_archive.assert_called_once_with(SOLVED)

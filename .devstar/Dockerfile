@@ -13,5 +13,5 @@ RUN python3 -c 'from importlib.metadata import version; assert version("programb
 
 COPY verification ./verification
 COPY manifests ./manifests
-COPY .devstar/agent.json .devstar/entrypoint.sh ./.devstar/
+COPY .devstar/agent.json .devstar/entrypoint.sh .devstar/Dockerfile.native ./.devstar/
 CMD ["sleep", "infinity"]

@@ -9,7 +9,8 @@ import subprocess
 import uuid
 import warnings
 
-from .docker_io import docker, image_info
+from .docker_io import docker
+from .resources import ensure_image
 
 PROBE_SCRIPT = Path(__file__).with_name('probe_worker.py').read_text()
 SANDBOX = ('--pull', 'never', '--network', 'none', '--init', '--cpus', '2', '--memory', '2g',
@@ -82,7 +83,7 @@ def probe_many(image, executable, cases, *, coverage=False, branches=False, find
 
 def repo_image():
     ref = os.getenv('VE_REPO_IMAGE', 'python:3.12-slim')
-    return image_info(ref)['Id']
+    return ensure_image(ref)['Id']
 
 
 @contextmanager

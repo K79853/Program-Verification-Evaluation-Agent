@@ -6,9 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .catalog import LOCK, has_task, tasks, lookup, prepare_blobs
-from .docker_io import docker, official_image, official_ref
+from .catalog import LOCK, has_task, tasks
+from .docker_io import official_image
 from .official import evaluate
+from .resources import prepare_official
 from .repository import SHA
 from .source import MAX_COMPRESSED, normalize
 from .submission import TASK_MANIFEST, source_directory, stage_source, task_manifest, validate_submission
@@ -75,17 +76,13 @@ def main():
     if not has_task(args.task):
         parser.error('Unknown task. Use catalog to find a full ProgramBench task ID.')
     if args.command == 'prepare':
-        lookup(args.task)
-        try:
-            official_image(args.task, args.data)
-        except ValueError:
-            if args.cache_only:
-                raise
-            docker('pull', '--platform', 'linux/amd64', official_ref(args.task, args.data), timeout=1800)
+        prepare_official(args.task, args.data, cache_only=args.cache_only)
         image, digests = official_image(args.task, args.data)
-        directory = prepare_blobs(args.data, args.task, cache_only=args.cache_only)
+        directory = args.data / 'blobs' / args.task
         print(json.dumps({'task': args.task, 'blobs': str(directory), 'image': image, 'digests': digests}))
         return 0
+    if args.command in ('pack', 'evaluate'):
+        prepare_official(args.task, args.data)
     if args.command == 'pack':
         summary = pack_commit(args.task, args.repository, args.commit, args.source_dir, args.data, args.out)
         print(json.dumps({'status': summary['status'], 'submission': str(args.out / 'submission.tar.gz'),
