@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .catalog import LOCK, TASKS, lookup, prepare_blobs
+from .catalog import LOCK, has_task, tasks, lookup, prepare_blobs
 from .docker_io import docker, official_image, official_ref
 from .official import evaluate
 from .repository import SHA
@@ -67,11 +67,12 @@ def main():
     grade.add_argument('--network', default='none', choices=['none', 'bridge'])
     args = parser.parse_args()
     if args.command == 'catalog':
-        selected = [v for k, v in TASKS.items() if args.filter.lower() in k.lower()]
-        print(json.dumps({'snapshot': LOCK['test_revision'], 'catalog_size': len(TASKS), 'matches': [
+        catalog = tasks()
+        selected = [v for k, v in catalog.items() if args.filter.lower() in k.lower()]
+        print(json.dumps({'snapshot': LOCK['test_revision'], 'catalog_size': len(catalog), 'matches': [
             {'id': row['id'], 'official_tests': row['tests'], 'branches': len(row['branches'])} for row in selected]}, indent=2))
         return 0
-    if args.task not in TASKS:
+    if not has_task(args.task):
         parser.error('Unknown task. Use catalog to find a full ProgramBench task ID.')
     if args.command == 'prepare':
         lookup(args.task)

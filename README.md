@@ -37,7 +37,7 @@ Evaluate Agent 是 DevStar Agent Team 的仓库级 Agent。它可以从候选源
 
 ## 命令行
 
-使用 Python 3.12 和 Docker Engine。在 Agent 仓库根目录运行以下示例。`prepare` 需要访问官方镜像仓库和测试快照，用它为每个目标任务准备一次本地缓存。
+使用 Python 3.12 和 Docker Engine。在 Agent 仓库根目录运行以下示例。`catalog` 从已安装的固定版本 ProgramBench SDK 读取任务列表。首次 `prepare` 需要访问官方镜像仓库和固定测试快照，准备目标任务的校验元数据与测试归档。
 
 ```bash
 python3 -m venv .venv
@@ -50,6 +50,10 @@ python -m verification.cli --data .data prepare "$task"
 python -m verification.cli --data .data pack "$task" /path/to/candidate-repo --out .state/pack
 python -m verification.cli --data .data evaluate "$task" .state/pack/submission.tar.gz .state/grade
 ```
+
+`manifests/programbench.json` 保存 SDK 版本、测试数据集、快照提交和镜像标签。每个任务的校验信息按需写入 `.data/metadata/<SDK版本>/<快照提交>/<任务ID>.json`，测试归档位于 `.data/blobs/<任务ID>/tests/`。
+
+升级旧部署后，先用 `prepare` 为用到的任务补齐元数据。已有归档通过官方哈希校验后直接复用。将完整 `.data` 复制到资源卷，之后可使用 `prepare "$task" --cache-only` 检查缓存，并在断网环境评测。离线首次使用需要预先复制已准备好的元数据和归档。
 
 `pack` 归档 Git 中已提交的文件。可选 `--commit <完整提交 SHA>` 和 `--source-dir <目录>`。已有 `compile.sh` 会保留。常见 Make、CMake、configure、Go 和锁定的 Cargo 项目可以从构建声明生成 `compile.sh`。构建需要在任务镜像中产出可执行的 `./executable`。独立打包时会验证一次断网构建。
 

@@ -8,7 +8,7 @@ import re
 import subprocess
 import uuid
 
-from .catalog import LOCK, ROOT, TASKS
+from .catalog import LOCK, ROOT, lookup
 
 
 def docker(*args, timeout=90, **kwargs):
@@ -28,7 +28,7 @@ def evaluation_label(out):
 
 
 def official_ref(task, data_dir):
-    name = TASKS[task]['image']
+    name = lookup(task)[0]['image']
     file = Path(data_dir) / 'image-pins.json'
     if file.is_file():
         pins = json.loads(file.read_text())
@@ -42,7 +42,7 @@ def official_ref(task, data_dir):
 
 
 def official_image(task, data_dir):
-    name = TASKS[task]['image']
+    name = lookup(task)[0]['image']
     ref = official_ref(task, data_dir)
     info = image_info(ref)
     if info['Architecture'] != 'amd64' or info['Os'] != 'linux':

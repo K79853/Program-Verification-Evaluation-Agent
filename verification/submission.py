@@ -4,7 +4,7 @@ import subprocess
 import tarfile
 import uuid
 
-from .catalog import LOCK, TASKS, digest
+from .catalog import LOCK, has_task, digest
 from .docker_io import docker, official_image
 from .repository_generation import build_command, discover
 from .sandbox import SANDBOX, cleanup
@@ -20,7 +20,7 @@ def task_manifest(raw):
     if not isinstance(data, dict) or data.get('schema_version') != 1:
         raise ValueError('task/manifest.json 需要 schema_version 1。')
     task = data.get('task_id')
-    if not isinstance(task, str) or task not in TASKS:
+    if not isinstance(task, str) or not has_task(task):
         raise ValueError('任务清单中的 task_id 不在 ProgramBench 任务目录中。')
     return data
 

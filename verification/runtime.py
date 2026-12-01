@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from .catalog import LOCK, ROOT, TASKS
+from .catalog import LOCK, ROOT, tasks
 from .devstar import DevStarEvents, RUNTIME_PROTOCOL
 from .docker_io import docker, evaluation_label
 from .issue import issue_command, resolve_plan
@@ -205,9 +205,9 @@ def run_event(event, body, target):
     repo, scope, issue, username = target
     action, args = issue_command(body, os.getenv('GITEA__BOT_USERNAME'), username)
     if action == 'status':
-        return {'summary': f'Evaluate Agent 在线。官方任务目录包含 {len(TASKS)} 项。'}
+        return {'summary': 'Evaluate Agent 在线。使用 /catalog 查询官方任务目录。'}
     if action == 'catalog':
-        matches = [row for task, row in TASKS.items() if args['query'].lower() in task.lower()]
+        matches = [row for task, row in tasks().items() if args['query'].lower() in task.lower()]
         lines = [f"测试快照 {LOCK['test_revision']}，匹配 {len(matches)} 项。"]
         lines.extend(f"- {row['id']}，{row['tests']} 条有效用例" for row in matches[:20])
         return {'summary': '\n'.join(lines)}

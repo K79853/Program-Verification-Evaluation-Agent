@@ -4,7 +4,7 @@ import gzip
 import json
 from pathlib import Path
 
-from .catalog import LOCK, digest, lookup, test_blobs
+from .catalog import LOCK, digest, lookup, metadata_path, test_blobs
 from .docker_io import docker, evaluation_label, official_image, wheel_volume
 
 
@@ -75,7 +75,8 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
             (junit / (row['branch'] + '.xml.gz')).write_bytes(gzip.compress(row['output'].encode(), mtime=0))
     summary = record_score(result, instance, expected)
     provenance = {'task': task, 'programbench_version': LOCK['programbench_version'],
-                  'test_revision': LOCK['test_revision'], 'image_id': image, 'repo_digests': digests,
+                  'test_revision': LOCK['test_revision'], 'test_metadata_sha256': digest(metadata_path(data_dir, task)),
+                  'image_id': image, 'repo_digests': digests,
                   'source': reference or {}, 'built_executable_sha256': result.executable_hash,
                   'staged_submission_sha256': digest(submission), 'active_branches': active,
                   'network': network, 'offline_wheels': bool(volume), 'model_calls': 0}

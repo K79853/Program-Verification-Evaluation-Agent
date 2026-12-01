@@ -51,6 +51,12 @@ def native_event(instruction, *, comment_text='请评测当前代码'):
 
 
 class IssueTests(unittest.TestCase):
+    def setUp(self):
+        # Request-resolution tests use synthetic task identities without the optional SDK.
+        catalog = patch('verification.catalog.official_instances', return_value={TASK: {}, 'tomnomnom__gron.88a6234': {}})
+        catalog.start()
+        self.addCleanup(catalog.stop)
+
     def test_plain_requests_and_optional_arguments(self):
         self.assertEqual('evaluate', issue_command(comment('@evaluate-agent 帮我评测'))[0])
         self.assertEqual('evaluate', issue_command(comment('@evaluate-agent 请帮我评测源码'))[0])

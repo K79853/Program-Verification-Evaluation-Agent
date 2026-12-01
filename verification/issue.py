@@ -5,7 +5,7 @@ import re
 import shlex
 from urllib.parse import unquote
 
-from .catalog import TASKS
+from .catalog import has_task
 from .devstar import RUNTIME_PROTOCOL, TASK_CONTRACT
 from .repository import SHA
 from .repository_generation import CONTINUATION_ROUNDS, MAX_ROUNDS, ROUND_LIMIT
@@ -50,7 +50,7 @@ def command(line):
     if action == 'replay':
         parser.add_argument('--suite', type=int)
     spec = vars(parser.parse_args(shlex.split(first[match.end():])))
-    if spec.get('task') is not None and spec['task'] not in TASKS:
+    if spec.get('task') is not None and not has_task(spec['task']):
         raise ValueError('未知 ProgramBench 任务，请用 /catalog 查询完整任务 ID。')
     if spec.get('commit') is not None and not SHA.fullmatch(spec['commit']):
         raise ValueError('请提供完整的 40 位提交 SHA。')
@@ -134,7 +134,7 @@ def delivery_at(repository, ref):
         return None
     task_ref, task = data['task_commit'], data.get('task')
     if (data.get('schema_version') != 1 or not isinstance(task_ref, str) or not SHA.fullmatch(task_ref)
-            or not isinstance(task, str) or task not in TASKS):
+            or not isinstance(task, str) or not has_task(task)):
         raise ValueError('候选交付清单中的任务或任务提交无效。')
     return {'task_ref': task_ref, 'task_id': task, 'source_dir': safe_path(data['source_dir']).as_posix()}
 
