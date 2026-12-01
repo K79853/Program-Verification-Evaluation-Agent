@@ -1,89 +1,76 @@
-# DevStar Agent Template
+# Evaluate Agent
 
-这是 DevStar 业务 Agent 的项目模板。新 Agent 应通过“从模板创建”生成独立仓库，不再通过 Fork 关系同步公共运行代码。
+Evaluate Agent 是 DevStar Agent Team 的仓库级 Agent。它可以从候选源码自动准备 `submission.tar.gz`，运行 ProgramBench 官方测试，也可以从一个 Linux CLI 仓库生成行为测试，供同一个 Issue 后续复测。
 
-## 仓库职责
+## 在 Issue 中使用
 
-Template 只提供：
+将 Evaluate Agent 作为独立 Agent 导入 DevStar Agent Team，并在目标仓库启用。仓库成员可以在 Issue 中直接发请求。
 
-- `.devstar/agent.json` Agent 能力声明；
-- `.devstar/entrypoint.sh` 通用启动入口；
-- `.devstar/Dockerfile` 基础容器构建方式；
-- `.devstar/workflows/ci.yaml` 干净环境和容器启动验证；
-- `src/adapter.mjs` 示例业务处理入口；
-- `.devstar/agent-runtime` 公共 Runtime 子模块。
+| Issue 评论 | Agent 执行的操作 |
+| --- | --- |
+| `@evaluate-agent 帮我评测` | 识别任务与候选提交，准备提交包，调用官方评测器。通用仓库已有收录套件时，会复测候选。 |
+| `@evaluate-agent 生成测试用例` | 锁定源码，构建参考程序，迭代生成并验证 CLI 行为测试。 |
+| `@evaluate-agent 继续迭代` | 复核并扩充同一 Issue 已收录的套件。 |
+| `@evaluate-agent 用生成的用例复测` | 用同一 Issue 的套件和固定构建规格重建、测试候选。 |
 
-注册、事件轮询、心跳、Git 凭据和评论回写由独立的 `devstar/agent-runtime` 仓库维护，并通过 `.devstar/agent-runtime` 子模块引入，不在业务 Agent 中复制。
+把目标仓库中候选源码的固定提交链接放在请求中，可以指定本次评测版本。也可以显式使用 `@evaluate-agent /evaluate --commit <完整提交 SHA>`。运行结束后，Bot 在 Issue 中发布一条结果，包含状态、候选 SHA 和本地证据目录。
 
-## 创建业务 Agent
+### 标记 ProgramBench 任务
 
-1. 在 DevStar 创建仓库时选择模板 `templates/agent-template`。
-2. 修改 `.devstar/agent.json` 中的名称、说明、运行模式和能力。
-3. 在 `src/adapter.mjs` 中实现业务事件处理。
-4. 声明业务需要的系统、Python 或 npm 依赖。
-5. 运行测试后，将业务 Agent 仓库添加到 DevStar Agent Team。
+在任务仓库默认分支提交 `task/manifest.json`。例如，以下配置将 cmatrix 的候选源码放在 `solution/` 目录。
 
-通过模板生成的仓库是独立仓库，不需要继续同步 Template。
-
-## Runtime 依赖
-
-`.devstar/agent-runtime` 是跟踪 `main` 分支的 Git Submodule。每次 Agent 构建启动时，`.devstar/entrypoint.sh` 会执行等价于以下命令的更新：
-
-```bash
-git submodule sync --recursive
-git submodule update --force --init --remote --recursive --depth 1
-```
-
-Runtime 目录由启动入口作为只读依赖管理，本地改动会在更新时被覆盖。启动日志会输出实际使用的 Runtime commit。业务 Agent 不需要提交 Runtime 升级 PR，下一次构建启动会自动获取最新版本。
-
-## 实现业务逻辑
-
-```js
-import {
-  extractCommand,
-  extractSourceEvent,
-  replyToSourceComment,
-  runDevstarAgent,
-} from "../.devstar/agent-runtime/src/index.mjs";
-
-async function handleEvent(eventPayload) {
-  const result = await myAgentRun(extractCommand(eventPayload));
-  const source = extractSourceEvent(eventPayload);
-  if (source === "issue_comment" || source === "pull_request_comment") {
-    await replyToSourceComment(eventPayload, result);
-  }
-  return {summary: result};
+```json
+{
+  "schema_version": 1,
+  "task_id": "abishekvashok__cmatrix.5c082c6",
+  "solution_dir": "solution"
 }
-
-await runDevstarAgent({handleEvent});
 ```
 
-## 两种运行模式
+省略 `solution_dir` 时，Agent 优先选 `solution/`，其次选仓库根目录。使用 `"."` 可以明确选择根目录。也可以用 `@evaluate-agent /evaluate <任务 ID>` 指定目录中的任务。
 
-- `subscription_service`：常驻运行，持续轮询事件并发送心跳。
-- `job_runner`：领取一条任务，处理完成后退出。
+## 命令行
 
-`.devstar/agent.json` 的 `launch_kind` 必须与 `.devstar/entrypoint.sh` 中的 `AGENT_LAUNCH_KIND` 一致。
-
-## 依赖声明
-
-业务 Agent 可以在 `.devstar/entrypoint.sh` 中声明：
-
-```sh
-export AGENT_REQUIREMENTS_ALPINE="python3 py3-pip"
-export AGENT_REQUIREMENTS_DEBIAN="python3 python3-pip"
-export AGENT_REQUIREMENTS_PIP="requests"
-export AGENT_REQUIREMENTS_NPM=""
-```
-
-Runtime 会根据容器系统安装这些依赖。依赖安装或业务 Adapter 启动失败时，启动过程直接失败并输出日志。
-
-## 本地检查
+使用 Python 3.12 和 Docker Engine。在 Agent 仓库根目录运行以下示例。`prepare` 需要访问官方镜像仓库和测试快照，用它为每个目标任务准备一次本地缓存。
 
 ```bash
-npm test
-sh .devstar/entrypoint.sh
-docker build -f .devstar/Dockerfile -t my-agent:test .
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+
+python -m verification.cli catalog cmatrix
+task=abishekvashok__cmatrix.5c082c6
+python -m verification.cli --data .data prepare "$task"
+python -m verification.cli --data .data pack "$task" /path/to/candidate-repo --out .state/pack
+python -m verification.cli --data .data evaluate "$task" .state/pack/submission.tar.gz .state/grade
 ```
 
-CI 会分别验证源码启动和当前 Dockerfile 构建启动，不依赖业务仓库中的额外验证脚本。
+`pack` 归档 Git 中已提交的文件。可选 `--commit <完整提交 SHA>` 和 `--source-dir <目录>`。已有 `compile.sh` 会保留。常见 Make、CMake、configure、Go 和锁定的 Cargo 项目可以从构建声明生成 `compile.sh`。构建需要在任务镜像中产出可执行的 `./executable`。独立打包时会验证一次断网构建。
+
+## DevStar 部署
+
+在 DevStar Agent Team 中为目标仓库启动逻辑 Agent 实例。模板适配 #536 的 `agent-task/v1`，使用 `one-shot` 模式处理一次委托，并用事件下发的 Bot 凭据回帖。
+
+选择允许控制器连接 Docker Engine 的 Linux 运行节点，在该 Engine 中构建镜像。容器配置和注册入口位于 `.devstar/`。
+
+```bash
+docker build -f .devstar/Dockerfile -t program-verification-evaluator:local-v1 .
+docker volume create program-verification-data
+docker volume create program-verification-state
+```
+
+通过上面的 `prepare` 命令准备本次需要的官方资源，将缓存复制到 `program-verification-data` 卷。`program-verification-state` 卷保存运行结果和已收录套件，后续复测需要保留此卷。设置 DevStar 站点地址，使 Agent 容器可以直接访问它。需要覆盖平台注入值时可设 `VE_PLATFORM_URL`。
+
+通用 CLI 的测试生成需要与项目匹配的本机构建镜像。Python CLI 可以使用本地 `python:3.12-slim`。C/C++ 的基础构建镜像可用以下命令准备。其他工具链、覆盖率工具和离线构建依赖可以通过 `VE_NATIVE_BUILD_IMAGE` 选择项目所需的镜像。
+
+```bash
+docker build -f .devstar/Dockerfile.native -t program-verification-native-build:local-v1 .
+```
+
+数据卷初始化命令、源码选择顺序、生成质量规则与文件说明见 [架构与提交范围](docs/architecture.md)。
+
+## 本地校验
+
+```bash
+python3 -m unittest discover -s tests -v
+```
