@@ -1,6 +1,5 @@
 import gzip
 import io
-import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -11,7 +10,6 @@ from verification.repository_generation import (build_command, case_key, continu
                                                  listed_subcommands, literal_dispatch, observe_with_effects,
                                                  options_from, positional_examples)
 from verification.probe_worker import execute
-from verification.repository_compression import compression_examples, inferred_roundtrips, stream_decoder
 from verification.repository_inputs import documented_examples, script_examples, upstream_examples
 from verification.suites import clean_case, input_bytes, trivial_outputs, validate_observation
 
@@ -90,7 +88,7 @@ class RepositoryGenerationTests(unittest.TestCase):
         rows = positional_examples('Usage : \n    tool [options] [input] [output]\n    -a  Switch', ())
         self.assertEqual([['input.txt'], ['input.txt', 'result.bin']], [row['argv'] for row in rows])
 
-    def test_inline_programs_and_roundtrips_use_discovered_capabilities(self):
+    def test_inline_programs_use_discovered_capabilities(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / 'source.tar.gz'
             with tarfile.open(archive, 'w:gz'):
@@ -98,15 +96,6 @@ class RepositoryGenerationTests(unittest.TestCase):
             rows = script_examples(archive, {'README': 'print("example")'}, 'tool', '-e stat  execute string stat', [])
         self.assertEqual(['-e', 'print("example")'], rows[0]['argv'])
         self.assertEqual([('0',), ('1',)], options_from({}, '-e stat  execute string stat', [])['-e'][:2])
-        decoder = stream_decoder(' -u, --uncompress  Decompress inputs\n -o  Write to standard output')
-        source = {'id': 'sample', 'provenance': {'file_observation': 'discovered'},
-                  'input': {'name': 'archive', 'files': {'input.txt': 'contents'},
-                            'steps': [{'argv': ['input.txt', 'packed'], 'stdin': ''}]},
-                  'expected': {'steps': [{'exit': 0, 'files': {'packed': 'sha256:' + 'a' * 64}}]}}
-        [scenario] = inferred_roundtrips([source], decoder, 0)
-        self.assertEqual(['-u', '-o', './packed'], scenario['steps'][1]['argv'])
-        self.assertEqual('presence', scenario['watch']['packed'])
-        self.assertEqual('input.txt', scenario['_provenance']['roundtrip_source'])
 
     def test_workflow_records_file_transitions_and_restored_content(self):
         case = clean_case({'name': 'move and restore', 'category': 'lifecycle', 'files': {'plain': 'data'},
@@ -123,14 +112,6 @@ class RepositoryGenerationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clean_case({**case, 'watch': {'../outside': 'content'}}, binary_fixtures=True)
 
-    def test_compression_workflows_require_documented_capabilities(self):
-        docs = {'manual': 'gzip --decompress --stdout --test --keep -11 --iterations --zip'}
-        cases = compression_examples(docs, '')
-        self.assertTrue(any(case.get('steps', [{}])[0]['argv'][:1] == ['-11'] for case in cases if 'steps' in case))
-        self.assertTrue(any('payload.txt.zip' in case.get('watch', {}) for case in cases))
-        self.assertFalse(compression_examples({'manual': 'gzip --decompress'}, ''))
-        for candidate in cases:
-            clean_case(candidate, binary_fixtures=True)
     def test_upstream_single_cli_calls_and_binary_stdin_are_replayable(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / 'source.tar.gz'

@@ -2,6 +2,12 @@
 
 Evaluate Agent 是 DevStar Agent Team 的仓库级 Agent。它可以从候选源码自动准备 `submission.tar.gz`，运行 ProgramBench 官方测试，也可以从一个 Linux CLI 仓库生成行为测试，供同一个 Issue 后续复测。
 
+## 初版支持范围
+
+测试生成面向能离线构建、通过命令行参数、标准输入或本地文件完成有限操作的 Linux CLI 程序。支持文本与字节输入、退出码与输出比较，以及最多三步的文件操作和文件状态检查。模型根据文档和覆盖反馈补充输入，参考程序实测产生预期结果。
+
+终端按键与屏幕交互、持续运行的网络服务、文件监听、专用压缩与格式策略属于后续扩展范围。例如 cmatrix 可通过 ProgramBench 官方评测入口评分，其交互式界面的自主测试生成需要终端扩展。历史实验套件若使用这些扩展字段，会在加载时报告不支持。
+
 ## 在 Issue 中使用
 
 将 Evaluate Agent 作为独立 Agent 导入 DevStar Agent Team，并在目标仓库启用。仓库成员可以在 Issue 中直接发请求。

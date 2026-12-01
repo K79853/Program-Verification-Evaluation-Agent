@@ -38,7 +38,7 @@ def cleanup(*args):
 
 
 def probe_many(image, executable, cases, *, coverage=False, branches=False, find_effects=False):
-    batch_size = 8 if any({'steps', 'terminal', 'tcp_exchange'} & case.keys() for case in cases) else 20
+    batch_size = 8 if any({'steps'} & case.keys() for case in cases) else 20
     if any(step.get('timeout_seconds', 5) > 5 for case in cases for step in case.get('steps', [case])):
         batch_size = min(batch_size, 4)
     if coverage and (profile_batch := os.getenv('VE_PROFILE_BATCH_SIZE')):
