@@ -1,4 +1,6 @@
 import hashlib
+import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -50,11 +52,10 @@ class ResourceTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root=Path(folder)
             (root/'requirements-eval.lock.txt').write_text('package==1 --hash=sha256:'+digest+'\n')
-            def download(args, **kwargs):
-                target=Path(args[args.index('--dest')+1])
+            def download(lock, target):
                 target.mkdir()
                 (target/'package.whl').write_bytes(payload)
-            with patch.object(resources, 'ROOT', root), patch.object(resources.subprocess, 'run', side_effect=download) as run:
+            with patch.object(resources, 'ROOT', root), patch.object(resources, 'download_dependencies', side_effect=download) as run:
                 cache=resources.prepare_wheels(root/'data')
                 self.assertEqual((cache/'package.whl').read_bytes(),payload)
                 self.assertEqual(resources.prepare_wheels(root/'data', cache_only=True),cache)
@@ -69,10 +70,10 @@ class ResourceTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root=Path(folder)
             (root/'requirements-eval.lock.txt').write_text('package==1 --hash=sha256:'+'0'*64+'\n')
-            def download(args, **kwargs):
-                target=Path(args[args.index('--dest')+1]); target.mkdir()
+            def download(lock, target):
+                target.mkdir()
                 (target/'package.whl').write_bytes(b'wrong')
-            with patch.object(resources, 'ROOT', root), patch.object(resources.subprocess, 'run', side_effect=download):
+            with patch.object(resources, 'ROOT', root), patch.object(resources, 'download_dependencies', side_effect=download):
                 with self.assertRaisesRegex(ValueError,'checksum'):
                     resources.prepare_wheels(root/'data')
                 self.assertFalse(any((root/'data/wheels').glob('*/package.whl')))
@@ -85,3 +86,27 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(docker.call_args.args[0],'build')
             self.assertIn('native',docker.call_args.args)
             self.assertEqual(docker.call_args.args[-1],resources.ROOT)
+
+    def test_source_release_is_selected_by_locked_hash(self):
+        payload = b'official source archive'
+        checksum = hashlib.sha256(payload).hexdigest()
+        release = {'urls': [{'filename': 'example-1.tar.gz', 'url': 'https://files.pythonhosted.org/example-1.tar.gz',
+                            'digests': {'sha256': checksum}}]}
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            lock = root / 'lock.txt'
+            lock.write_text('example==1 --hash=sha256:' + checksum + '\n')
+            with patch.object(resources.urllib.request, 'urlopen', side_effect=[
+                    io.BytesIO(json.dumps(release).encode()), io.BytesIO(payload)]):
+                resources.download_dependencies(lock, root / 'download')
+            self.assertEqual((root / 'download/example-1.tar.gz').read_bytes(), payload)
+
+    def test_unpublished_hash_is_rejected_before_artifact_download(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            lock = root / 'lock.txt'
+            lock.write_text('example==1 --hash=sha256:' + '0' * 64 + '\n')
+            with patch.object(resources.urllib.request, 'urlopen', return_value=io.BytesIO(b'{"urls": []}')) as fetch:
+                with self.assertRaisesRegex(ValueError, 'unavailable'):
+                    resources.download_dependencies(lock, root / 'download')
+                self.assertEqual(fetch.call_count, 1)

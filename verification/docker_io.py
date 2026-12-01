@@ -63,18 +63,18 @@ def wheel_volume(data_dir):
     prepared = folder / digest(lock)
     if prepared.is_dir():
         folder = prepared
-    if not folder.is_dir() or not any(folder.glob('*.whl')):
+    if not folder.is_dir() or not any(folder.iterdir()):
         yield None
         return
     expected = set(re.findall(r'sha256:([0-9a-f]{64})', lock.read_text()))
-    wheels = sorted(folder.glob('*.whl'))
+    wheels = sorted(p for p in folder.iterdir() if p.is_file())
     if {digest(p) for p in wheels} != expected:
-        raise ValueError(f'Offline wheels do not match {lock.name}.')
+        raise ValueError(f'Offline dependencies do not match {lock.name}.')
     volume = 've-wheels-' + uuid.uuid4().hex[:16]
     helper = None
     docker('volume', 'create', volume)
     try:
-        # Only the checksum-verified wheels are staged in the named volume.
+        # Only the checksum-verified release artifacts are staged in the named volume.
         helper = docker('create', '--pull', 'never', '--network', 'none', '--mount',
                         f'type=volume,src={volume},dst=/wheels', os.getenv('VE_REPO_IMAGE', 'python:3.12-slim'), 'sleep', '600').decode()
         docker('start', helper)
