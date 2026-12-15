@@ -1,8 +1,9 @@
 """Run the published ProgramBench evaluator and retain its raw evidence."""
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack
 import gzip
 import json
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -58,15 +59,20 @@ def record_score(result, instance, expected):
 
 
 def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, reference=None, fixture=None,
-             egress=None, candidate_image=None):
+             egress=None, candidate_image=None, owner=None, sdk_tag=None):
     from programbench.eval import eval as sdk
     from programbench.utils.load_data import get_active_branches, get_ignored_branches, get_ignored_tests
 
     entry, instance, expected = lookup(task)
     blobs = test_blobs(data_dir, task)
     image, digests = official_image(task, data_dir, candidate_image=candidate_image)
-    tag = 've-' + image.removeprefix('sha256:')[:24]
-    docker('tag', image, entry['image'] + ':' + tag)
+    if sdk_tag:
+        tag = sdk_tag.rsplit(':', 1)[1]
+        if sdk_tag != 'verification-sdk:' + tag or json.loads(docker('image', 'inspect', sdk_tag))[0]['Id'] != image:
+            raise ValueError('SDK image alias no longer matches the verified image.')
+    else:
+        # Standalone CLI runs have no Agent lease. Scope the alias to this invocation.
+        tag = 've-' + uuid.uuid4().hex
     if network not in {'none', 'bridge'}:
         raise ValueError('Official network must be none or bridge.')
     if egress and (fixture or network != 'none'):
@@ -147,9 +153,17 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    with (nullcontext(None) if egress else wheel_volume(data_dir)) as volume:
+    with ExitStack() as stack:
+        if not sdk_tag:
+            from .lifecycle import remove_ref
+            alias = 'verification-sdk:' + tag
+            docker('tag', image, alias)
+            stack.callback(remove_ref, alias, image)
+        volume = None if egress else stack.enter_context(wheel_volume(data_dir, owner=owner))
         args = ['--pull', 'never', '--memory', '4g', '--memory-swap', '4g',
                 '--pids-limit', '512', '--cap-drop', 'SYS_PTRACE', '--label', evaluation_label(out)]
+        if owner:
+            args.extend(['--label', 'verification.owner=' + owner])
         if egress:
             constraints = Path(egress.resolver).with_name('pip-constraints.txt')
             args.extend(egress.args(mount_resolver=False))
@@ -185,7 +199,7 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
             result = runner(tests_branches=active,
                 tests_by_branch={b: instance['branches'][b]['tests'] for b in active},
                 ignored_tests=get_ignored_tests(instance), ignored_branches=get_ignored_branches(instance),
-                image_name=entry['image'], image_tag=tag, solution_branch='submission',
+                image_name='verification-sdk', image_tag=tag, solution_branch='submission',
                 submission_archive=Path(submission).resolve(), blob_dir=blobs,
                 remove_hashes=instance.get('eval_clean_hashes', []), instance_id=task,
                 docker_cpus=cpus, branch_workers=1, branch_retries=1).run()

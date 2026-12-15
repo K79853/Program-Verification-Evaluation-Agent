@@ -373,8 +373,11 @@ class IssueTests(unittest.TestCase):
             with (patch.object(runtime.RUNTIME, 'platform_url', return_value=BASE),
                   patch('verification.runtime.Repository', return_value=repo),
                   patch('verification.runtime.subprocess.run', side_effect=worker) as execute,
-                  patch('verification.runtime.docker', return_value=b''),
+                  patch('verification.runtime.Resources') as resources,
                   patch('verification.runtime.prepare_official') as prepare):
+                active = resources.return_value.lease.return_value.__enter__.return_value
+                active.owner, active.ref = '1' * 32, 'task:tag'
+                active.sdk_tag.return_value = 'task:temporary'
                 one = runtime.handle(event)
                 repo.default_head.return_value = OTHER
                 two = runtime.handle(event)

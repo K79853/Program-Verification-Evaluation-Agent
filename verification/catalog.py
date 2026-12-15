@@ -132,7 +132,7 @@ def test_blobs(data_dir, task_id):
     return path
 
 
-def prepare_blobs(data_dir, task_id, cache_only=False):
+def prepare_blobs(data_dir, task_id, cache_only=False, *, download_cache=None):
     from huggingface_hub import hf_hub_download
 
     record = task_metadata(data_dir, task_id, prepare=True, cache_only=cache_only)
@@ -144,7 +144,7 @@ def prepare_blobs(data_dir, task_id, cache_only=False):
             continue
         source = Path(hf_hub_download(repo_id=LOCK['test_repository'], repo_type='dataset',
             revision=LOCK['test_revision'], filename=f'{task_id}/tests/{target.name}',
-            local_files_only=cache_only, token=False))
+            local_files_only=cache_only, token=False, cache_dir=download_cache))
         if not matches(source, expected):
             raise ValueError(f'Official download failed checksum: {task_id}/{branch}')
         with TemporaryDirectory(dir=folder) as staging:

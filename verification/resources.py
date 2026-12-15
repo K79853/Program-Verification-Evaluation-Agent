@@ -78,7 +78,7 @@ def prepare_wheels(data_dir, *, cache_only=False):
 
 
 def prepare_official(task, data_dir, notify=lambda phase: None, *, cache_only=False, prepare_test_wheels=True,
-                     candidate_image=None):
+                     candidate_image=None, managed=False):
     lookup(task)
     with resource_lock(data_dir, task):
         notify('preparing_task_image')
@@ -91,11 +91,15 @@ def prepare_official(task, data_dir, notify=lambda phase: None, *, cache_only=Fa
                    timeout=1800)
             official_image(task, data_dir, candidate_image=candidate_image)
         notify('preparing_test_resources')
-        prepare_blobs(data_dir, task, cache_only=cache_only)
+        if managed:
+            prepare_blobs(data_dir, task, cache_only=cache_only, download_cache=Path(data_dir) / 'hub')
+        else:
+            prepare_blobs(data_dir, task, cache_only=cache_only)
     if prepare_test_wheels:
         notify('preparing_evaluator_dependencies')
         prepare_wheels(data_dir, cache_only=cache_only)
-    ensure_image(os.getenv('VE_REPO_IMAGE', 'python:3.12-slim'), cache_only=cache_only)
+    if not managed:
+        ensure_image(os.getenv('VE_REPO_IMAGE', 'python:3.12-slim'), cache_only=cache_only)
 
 
 def native_image(recipe, *, files=()):
