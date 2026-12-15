@@ -1,7 +1,8 @@
 """Public HTTP(S) and DNS for a single isolated benchmark job."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from functools import lru_cache
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 import json
@@ -20,13 +21,38 @@ def is_public(address):
     return address.is_global and not (address.is_multicast or address.is_reserved)
 
 
+working = {}
+resolver_pool = ThreadPoolExecutor(max_workers=12)
+
+
 def doh_request(endpoints, request, decode):
-    for endpoint in endpoints:
+    # A cold sequence of unreachable resolvers can exceed libc's DNS deadline.
+    # Race only the first query (or failover), then reuse the working provider.
+    def lookup(endpoint):
+        with opener.open(request(endpoint), timeout=3) as response:
+            return decode(response)
+
+    preferred = working.get(endpoints)
+    errors = (OSError, ValueError, HTTPException)
+    if preferred:
         try:
-            with opener.open(request(endpoint), timeout=3) as response:
-                return decode(response)
-        except (OSError, ValueError) as error:
+            return lookup(preferred)
+        except errors as error:
             last_error = error
+            working.pop(endpoints, None)
+    pending = {resolver_pool.submit(lookup, url): url for url in endpoints if url != preferred}
+    try:
+        for future in as_completed(pending):
+            try:
+                result = future.result()
+            except errors as error:
+                last_error = error
+                continue
+            working[endpoints] = pending[future]
+            return result
+    finally:
+        for future in pending:
+            future.cancel()
     raise OSError('Public DNS-over-HTTPS is unavailable') from last_error
 
 
@@ -191,8 +217,8 @@ if __name__ == '__main__':
         raise SystemExit('Expected an unauthenticated HTTP upstream proxy address.')
     opener = build_opener(ProxyHandler({'https': proxy} if proxy else {}))
     cloudflare = 'https://cloudflare-dns.com/dns-query'
-    doh = https_endpoints('PB_DOH_ENDPOINT', 'https://dns.google/dns-query', cloudflare)
-    doh_json = https_endpoints('PB_DOH_JSON_ENDPOINT', 'https://dns.google/resolve', cloudflare)
+    doh = https_endpoints('PB_DOH_ENDPOINT', 'https://dns.google/dns-query', cloudflare, 'https://dns.alidns.com/dns-query')
+    doh_json = https_endpoints('PB_DOH_JSON_ENDPOINT', 'https://dns.google/resolve', cloudflare, 'https://dns.alidns.com/resolve')
     with ThreadingUDPServer((bind, 53), DNSHandler) as dns, ThreadingHTTPServer((bind, 3128), Proxy) as web:
         dns.daemon_threads = True
         threading.Thread(target=dns.serve_forever, daemon=True).start()

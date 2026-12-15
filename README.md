@@ -104,3 +104,9 @@ Agent 通过 Docker 节点 ID 和官方镜像引用隔离管理记录，使用�
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+### 受限网络下的下载
+
+Agent 镜像首次构建仍需能拉取 Docker CLI 和已固定摘要的 Python 基础镜像。Docker Hub 不可达时，可由站点为 Docker 引擎和实际构建器配置可信镜像源。控制器构建阶段优先使用默认 Debian 源和 PyPI，连接异常时尝试腾讯云、清华镜像，保留 Debian 仓库签名检查。联网评测先在相同任务镜像和隔离网络中，从 PyPI、清华和腾讯云各尝试下载锁定的 pytest-timeout wheel。连接异常时允许 pip 重试一次，每个源最多等待 35 秒。探针容器不挂载提交和测试数据，随探测结束删除。选择通过哈希校验且用时最短的源，记录下载耗时和每个测试容器的探测结果。控制端依赖保持 ProgramBench 1.2.5，测试依赖仍受版本约束。
+
+当官方数据服务不可用时，仅为 `manifests/test-metadata.json` 记录过完整官方元数据 SHA-256 的任务启用 HF-Mirror。这些摘要来自相同 SDK、测试仓库及固定提交的已完成官方评测。先检查完整元数据摘要，再按清单校验各分支包。无法核实则中止，不计分。清单外任务沿用官方 SDK 路径。隔离网络在首次查询或故障切换时并行查询默认 DNS 服务 Google、Cloudflare 和 AliDNS，之后优先复用有效应答方，显式指定 PB_DOH_ENDPOINT 或 PB_DOH_JSON_ENDPOINT 时对应查询仍只用指定地址。

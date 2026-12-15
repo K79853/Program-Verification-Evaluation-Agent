@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+from urllib.request import Request, urlopen
+from http.client import HTTPException
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,11 +78,69 @@ def validate_metadata(record, entry):
     return record
 
 
+def metadata_pin(task_id):
+    pins = json.loads((ROOT / 'manifests/test-metadata.json').read_text())
+    return pins['sha256'].get(task_id) if pins['source'] == LOCK else None
+
+
+HUB = 'https://huggingface.co'
+MIRROR = 'https://hf-mirror.com'
+HEADERS = {'User-Agent': 'DevStar-Evaluate-Agent/1'}
+
+
+def pinned_metadata(task_id, entry, names):
+    # Trust only digests captured from the pinned official SDK snapshot.
+    pin = metadata_pin(task_id)
+    if not pin:
+        raise ValueError('No trusted snapshot digest for the mirror.')
+    for endpoint in (HUB, MIRROR):
+        url = (f"{endpoint}/api/datasets/{LOCK['test_repository']}/tree/"
+               f"{LOCK['test_revision']}/{task_id}/tests")
+        try:
+            with urlopen(Request(url, headers=HEADERS), timeout=6 if endpoint == HUB else 30) as response:
+                files = {f['path']: f for f in json.load(response) if f.get('type') == 'file'}
+            archives = {}
+            # Match the official get_paths_info request order, not the listing order.
+            for name, branch in names.items():
+                item = files[name]
+                checksum = {'sha256': item['lfs']['oid']} if item.get('lfs') else {'git_blob_sha1': item['oid']}
+                archives[branch] = {'size': item['size'], **checksum}
+            record = validate_metadata({'source': LOCK, 'task': entry, 'archives': archives}, entry)
+            if hashlib.sha256((json.dumps(record, indent=2) + '\n').encode()).hexdigest() != pin:
+                raise ValueError('Test metadata differs from the official snapshot.')
+            return record
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+            if endpoint == MIRROR:
+                raise ValueError('Unable to verify pinned test metadata.') from exc
+
+
+def fetch_archive(task_id, target, expected, endpoints):
+    for endpoint in endpoints:
+        url = (f"{endpoint}/datasets/{LOCK['test_repository']}/resolve/"
+               f"{LOCK['test_revision']}/{task_id}/tests/{target.name}")
+        try:
+            with TemporaryDirectory(dir=target.parent) as staging:
+                temporary = Path(staging) / target.name
+                with urlopen(Request(url, headers=HEADERS), timeout=12 if endpoint == HUB else 60) as response:
+                    with temporary.open('wb') as output:
+                        shutil.copyfileobj(response, output)
+                if not matches(temporary, expected):
+                    raise ValueError('Archive checksum mismatch.')
+                temporary.replace(target)
+                return endpoint
+        except (OSError, HTTPException, ValueError) as exc:
+            last_error = exc
+    raise ValueError(f'Unable to verify test archive: {target.name}') from last_error
+
+
 def task_metadata(data_dir, task_id, *, prepare=False, cache_only=False):
     entry, _, _ = lookup(task_id)
     path = metadata_path(data_dir, task_id)
     if path.is_file():
         try:
+            pin = metadata_pin(task_id)
+            if pin and digest(path) != pin:
+                raise ValueError('Invalid cached metadata digest.')
             return validate_metadata(json.loads(path.read_text()), entry)
         except (ValueError, TypeError):
             if not prepare or cache_only:
@@ -91,6 +151,8 @@ def task_metadata(data_dir, task_id, *, prepare=False, cache_only=False):
     from huggingface_hub import HfApi, RepoFile
 
     names = {f'{task_id}/tests/{branch}.tar.gz': branch for branch in entry['branches']}
+    if metadata_pin(task_id):
+        return publish_metadata(path, pinned_metadata(task_id, entry, names))
     files = HfApi(token=False).get_paths_info(LOCK['test_repository'], list(names),
                     repo_type='dataset', revision=LOCK['test_revision'])
     archives = {}
@@ -102,6 +164,10 @@ def task_metadata(data_dir, task_id, *, prepare=False, cache_only=False):
             raise ValueError('Official LFS archive size mismatch.')
         archives[names[file.path]] = {'size': file.size, **checksum}
     record = validate_metadata({'source': LOCK, 'task': entry, 'archives': archives}, entry)
+    return publish_metadata(path, record)
+
+
+def publish_metadata(path, record):
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as staging:
         temporary = Path(staging) / path.name
@@ -138,9 +204,16 @@ def prepare_blobs(data_dir, task_id, cache_only=False, *, download_cache=None):
     record = task_metadata(data_dir, task_id, prepare=True, cache_only=cache_only)
     folder = Path(data_dir) / 'blobs' / task_id / 'tests'
     folder.mkdir(parents=True, exist_ok=True)
+    pinned = metadata_pin(task_id)
+    endpoints = (HUB, MIRROR)
     for branch, expected in record['archives'].items():
         target = folder / (branch + '.tar.gz')
         if matches(target, expected):
+            continue
+        if pinned and not cache_only:
+            used = fetch_archive(task_id, target, expected, endpoints)
+            print(f'Verified {target.name} from {used}', flush=True)
+            endpoints = (used, MIRROR if used == HUB else HUB)
             continue
         source = Path(hf_hub_download(repo_id=LOCK['test_repository'], repo_type='dataset',
             revision=LOCK['test_revision'], filename=f'{task_id}/tests/{target.name}',
