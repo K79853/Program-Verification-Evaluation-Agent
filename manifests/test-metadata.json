@@ -1,0 +1,32 @@
+{
+  "sha256": {
+    "abishekvashok__cmatrix.5c082c6": "848eec27333a45e7711ea2c883a397138eed0fd91f7fa84550401fc21f44f01f",
+    "anordal__shellharden.6a6ffd4": "c126f5a11f1aba8386a30abe4fc9a02b6b464fcb87d25421ac134e0e3c348653",
+    "arthursonzogni__json-tui.17a22b6": "f675d9ecbae3969d598c7c1af962e5e31eb670c6da36cd9411991ad185642907",
+    "astaxie__bat.17d1080": "9c0b9ff0f3fbcdec2d5f9bfbe98dbe39807ffe632ea42d5ac1404061e7679683",
+    "clog-tool__clog-cli.7066cba": "974e12a3d45fc796266bd491ad5b97dd0ccd10953d2dc278d0d60b19f93e8281",
+    "cmatsuoka__figlet.202a0a8": "66c4b8d8be746f7c2e5d35143190df180b7c5b626ca98c2ab8c8476c4f4300f2",
+    "cslarsen__jp2a.61d205f": "af37d0a502493f4dd47de69e7170e82e21d21300b65be761c5751542f67e1d7d",
+    "drew-alleman__datasurgeon.d257cee": "60a40bbcf2e4e7c7f398b42d5228d12e71712c45b5262546482b3d9a94971d01",
+    "eliukblau__pixterm.1a93fd5": "03eea867116509e2172fec17131b73ba7526ad69db2f7d82a031613f8182452c",
+    "eradman__entr.8e2e8b4": "38a5f871e16492f0a64259e796209bcddfd72cae95d25476afc9195056742c68",
+    "kisielk__errcheck.dacab89": "3d8862530e2ebf81690215ee8bc6c00b86e2510d0c231e9adaded74f839c6092",
+    "mgdm__htmlq.6e31bc8": "4bb8978a0a51207cc874d304d2ee7dc6c31dace2227341677f353982bcb7b3a5",
+    "mibk__dupl.1bf052b": "e5d781199e451a874501c9c8af2adefb6cf7457c90ca8986eec0347a4c850c0f",
+    "miserlou__loop.209927c": "40f6ada292c3f84a36969ed093c35c8af8cf1dcf1a852bf859f8ebdbcf76c969",
+    "multiprocessio__dsq.c3ae0ba": "392f4b0ee2401debd76e37b0f14957a826476c2feb60cb8baa5d5e4baa5a4daf",
+    "nachoparker__dutree.44e877d": "54ac47affc4ba15522703cfee740e64edaf345020daf230c148e46f548e24bbd",
+    "rbakbashev__elfcat.52f8cc7": "a7589850de418d148a68fbcedcc8a33e472845fdc83a9847bff2782340feded6",
+    "rs__curlie.5dfcbb1": "9411e0bebe7bcccf7172cbc2d47c3219a99a9a33b5c8db98f855336633b97ea7",
+    "rs__jplot.2a54bcc": "551e29e79719a0bfe18e65dc2b2b04f75e4fd7c4dc33f91b7ddca2065e862a0c",
+    "sclevine__yj.8016400": "578cbbe9ea2c52df7f7a30287123cd257426479fd4ae1b4c87694eb73356c463",
+    "sheepla__pingu.926d475": "d2ac7a2a393032680abec5d32cc76d2f92bbeed642117f12dc839325fc2714a6",
+    "sirwart__ripsecrets.34c9e03": "685fc740ca3f2627c0543546d32686dc96608f9d0b261752b29e32c31f9ceabe"
+  },
+  "source": {
+    "programbench_version": "1.2.5",
+    "task_image_tag": "task_cleanroom_v6",
+    "test_repository": "programbench/ProgramBench-Tests",
+    "test_revision": "5954a1957b5e0d770ec2c5523506abd212806315"
+  }
+}

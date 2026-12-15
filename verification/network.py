@@ -90,7 +90,7 @@ def cleanup(docker, *args):
 
 
 @contextmanager
-def job_egress(docker, *, constraints=None, go_cache_tasks=()):
+def job_egress(docker, *, constraints=None, go_cache_tasks=(), owner=None):
     if not online_enabled():
         yield None
         return
@@ -108,20 +108,21 @@ def job_egress(docker, *, constraints=None, go_cache_tasks=()):
     gateway = network + '-gateway'
     uplink = network + '-uplink'
     volume = network + '-config'
+    labels = ['--label', 'verification.owner=' + owner] if owner else []
     try:
-        docker('network', 'create', '--internal', '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated', network)
-        docker('network', 'create', uplink)
+        docker('network', 'create', *labels, '--internal', '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated', network)
+        docker('network', 'create', *labels, uplink)
         [isolated] = json.loads(docker('network', 'inspect', network))
         subnet = ip_network(isolated['IPAM']['Config'][0]['Subnet'])
         address = str(subnet.network_address + 2)
-        docker('volume', 'create', volume)
+        docker('volume', 'create', *labels, volume)
         files = {'resolv.conf': f'nameserver {address}\noptions timeout:5 attempts:2\n'}
         if constraints is not None:
             files['pip-constraints.txt'] = constraints
         write_files = ('import json,sys; from pathlib import Path; '
                        'files=json.load(sys.stdin); '
                        '[Path("/config", name).write_text(data) for name,data in files.items()]')
-        docker('run', '--rm', '-i', '--network', 'none',
+        docker('run', '--rm', *labels, '-i', '--network', 'none',
                '--mount', f'type=volume,src={volume},dst=/config',
                '--entrypoint', 'python3', image, '-c', write_files, input=json.dumps(files).encode())
         [storage] = json.loads(docker('volume', 'inspect', volume))
@@ -131,7 +132,7 @@ def job_egress(docker, *, constraints=None, go_cache_tasks=()):
             if value := os.getenv(name):
                 env.extend(['-e', f'{name}={value}'])
         server = Path(__file__).with_name('job_gateway.py').read_text()
-        docker('run', '--rm', '-d', '--name', gateway, '--network', uplink,
+        docker('run', '--rm', *labels, '-d', '--name', gateway, '--network', uplink,
                '--network', f'name={network},ip={address}', '--read-only', '--user', '65534:65534',
                '--cap-drop', 'ALL', '--cap-add', 'NET_BIND_SERVICE', '--security-opt', 'no-new-privileges',
                '--memory', '192m', '--pids-limit', '96', *env, '--entrypoint', 'python3', image, '-u', '-c', server)

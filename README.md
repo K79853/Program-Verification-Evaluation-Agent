@@ -82,7 +82,7 @@ pytest 的长参数标识使用 `parametrize_long_str_id_strategy=legacy`，使 
 2. 在目标仓库保存可用的模型连接，然后启用该 Agent。
 3. 在 Issue 评论 `@evaluate-agent 帮我评测` 或 `@evaluate-agent 生成测试用例`。
 
-DevStar 根据 `.devstar/devcontainer.json` 自动构建控制器镜像并挂载持久化卷。Agent 在首次请求时自动准备资源，用户无需运行 `prepare`、手工构建镜像或复制测试数据。首次请求包含下载和构建时间；后续请求复用缓存。普通 CLI 生成会按识别出的构建方式准备 C/C++、Python、Go 或 Rust 构建镜像。
+DevStar 根据 `.devstar/devcontainer.json` 自动构建控制器镜像并挂载持久化卷。Agent 在首次请求时自动准备资源，用户无需运行 `prepare`、手工构建镜像或复制测试数据。首次请求包含下载和构建时间，后续评测可在保留期内复用缓存。普通 CLI 生成会按识别出的构建方式准备 C/C++、Python、Go 或 Rust 构建镜像。
 
 部署要求 Linux Docker 执行节点允许控制器访问 Docker socket，支持隔离桥接和多网络连接，并允许拉取镜像、依赖和官方测试数据。Kubernetes 等其他执行后端需要相应的 Docker 执行能力适配。通用仓库自建套件沿用离线隔离构建，可用 `VE_NATIVE_BUILD_IMAGE` 提供特殊依赖；ProgramBench 官方流程的构建默认联网。
 
@@ -90,8 +90,23 @@ DevStar 根据 `.devstar/devcontainer.json` 自动构建控制器镜像并挂载
 
 源码选择顺序、生成质量规则与文件说明见 [架构与提交范围](docs/architecture.md)。
 
+## 官方评测资源的保留与回收
+
+Agent 通过 Docker 节点 ID 和官方镜像引用隔离管理记录，使用同一数据卷上的文件锁串行访问同一任务资源。每个仓库的工单或 PR 独立续期。请让同一 Docker 节点上的 Evaluate 实例共用数据卷。
+
+- 只有完整、无异常且全部通过的官方评测会立即释放当前讨论的占用。打包、失败或中断后，保留可复用的镜像、SDK 标签和联网下载缓存。默认从该讨论最后一次打包或评测结束算起保留 24 小时。控制容器变量 `VE_RESOURCE_TTL_SECONDS` 可设为正整数秒，默认 `86400`。
+- Agent 启动时及在线期间每分钟检查一次到期记录。运行中的任务持有锁，其他讨论尚在保留期内也会继续保留资源。停机期间到期的记录在恢复时处理。已结束的执行容器、网络和临时卷随每轮释放，避免留存可执行工作负载。
+- 只清理本 Agent 建立的隔离缓存和确认由本轮组创建的 Docker 引用。发现其他标签、已有镜像、活动容器或归属不确定时保守保留。外部网关、共享基础镜像、管理员预热缓存与证据卷不纳入清理。离线模式继续使用管理员预置的数据目录。
+- 每轮结果目录中的 `resources.json` 记录官方镜像摘要、归属、SDK 标签和清理状态。源码包、原始评测结果、JUnit、成绩、测试快照和失败附件独立保留。手动 CLI 预热和本地离线使用的缓存由操作者管理。
+
 ## 本地校验
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+### 受限网络下的下载
+
+Agent 镜像首次构建仍需能拉取 Docker CLI 和已固定摘要的 Python 基础镜像。Docker Hub 不可达时，可由站点为 Docker 引擎和实际构建器配置可信镜像源。控制器构建阶段优先使用默认 Debian 源和 PyPI，连接异常时尝试腾讯云、清华镜像，保留 Debian 仓库签名检查。联网评测先在相同任务镜像和隔离网络中，从 PyPI、清华和腾讯云各尝试下载锁定的 pytest-timeout wheel。连接异常时允许 pip 重试一次，每个源最多等待 35 秒。探针容器不挂载提交和测试数据，随探测结束删除。选择通过哈希校验且用时最短的源，记录下载耗时和每个测试容器的探测结果。控制端依赖保持 ProgramBench 1.2.5，测试依赖仍受版本约束。
+
+当官方数据服务不可用时，仅为 `manifests/test-metadata.json` 记录过完整官方元数据 SHA-256 的任务启用 HF-Mirror。这些摘要来自相同 SDK、测试仓库及固定提交的已完成官方评测。先检查完整元数据摘要，再按清单校验各分支包。无法核实则中止，不计分。清单外任务沿用官方 SDK 路径。隔离网络在首次查询或故障切换时并行查询默认 DNS 服务 Google、Cloudflare 和 AliDNS，之后优先复用有效应答方，显式指定 PB_DOH_ENDPOINT 或 PB_DOH_JSON_ENDPOINT 时对应查询仍只用指定地址。

@@ -77,11 +77,12 @@ def stage_repository(repository, plan, out, *, reuse_archive=False):
     return {'repository': repository.name, 'commit': ref, **meta}
 
 
-def check_build(image, archive, log, *, egress=None):
+def check_build(image, archive, log, *, egress=None, owner=None):
+    labels = ['--label', 'verification.owner=' + owner] if owner else []
     name = 've-pack-' + uuid.uuid4().hex[:14]
     network_args = egress.args() if egress else ['--network', 'none']
     try:
-        docker('run', '--rm', '-d', '--name', name, *BUILD_SANDBOX, *network_args, '--read-only',
+        docker('run', '--rm', '-d', '--name', name, *labels, *BUILD_SANDBOX, *network_args, '--read-only',
                '--mount', f'type=volume,dst={WORKSPACE},volume-nocopy',
                '--mount', 'type=volume,dst=/tmp,volume-nocopy',
                '--entrypoint', 'sleep', image, '960')
@@ -105,11 +106,11 @@ def check_build(image, archive, log, *, egress=None):
         cleanup('rm', '-f', '-v', name)
 
 
-def validate_submission(task, source, data_dir, out, *, candidate_image=None):
+def validate_submission(task, source, data_dir, out, *, candidate_image=None, owner=None):
     image, digests = official_image(task, data_dir, candidate_image=candidate_image)
-    with job_egress(docker) as egress:
+    with job_egress(docker, owner=owner) as egress:
         network = egress.network if egress else 'none'
-        code = check_build(image, out / SUBMISSION, out / 'build.log', egress=egress)
+        code = check_build(image, out / SUBMISSION, out / 'build.log', egress=egress, owner=owner)
     summary = {'kind': 'programbench_submission', 'status': 'packed' if code == 0 else 'build_failed',
                'schema_version': 1, 'benchmark_instance': task, 'source': source,
                'candidate_commit': source['commit'], 'submission_sha256': source['submission_sha256'],

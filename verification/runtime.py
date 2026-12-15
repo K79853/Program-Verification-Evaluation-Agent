@@ -11,15 +11,15 @@ import threading
 import time
 
 from .catalog import LOCK, ROOT, digest, lookup, tasks
-from .devstar import DevStarEvents, RUNTIME_PROTOCOL
-from .docker_io import docker, evaluation_label
+from .devstar import DevStarEvents, RUNTIME_PROTOCOL, TASK_CONTRACT
 from .failure_analysis import issue_feedback, make_analysis, replay_failures, write_analysis
-from .issue import issue_command, pull_request_number, resolve_plan
+from .issue import issue_command, native_task, pull_request_number, resolve_plan
 from .network import online_enabled
 from .repository import Repository, SHA
 from .repository_generation import build_command, generate_repository
-from .sandbox import build_candidate, cleanup
+from .sandbox import build_candidate
 from .resources import prepare_official
+from .lifecycle import Resources, janitor, retention
 from .submission import SUBMISSION, stage_repository, validate_submission
 from .suites import REPOSITORY_RUNNER, canonical, read_suite, replay
 
@@ -130,13 +130,13 @@ def replay_generated(repository, plan, out):
         return replay(suite, image, executable, out, candidate)
 
 
-def evaluate_official(repository, plan, out):
+def evaluate_official(repository, plan, out, resources, data, pin):
     ACTIVE['phase'] = 'pack'
     source = stage_repository(repository, plan, out, reuse_archive=True)
     source['task_commit'] = plan['task_commit']
     save(out / 'job.json', {'task': plan['task'], 'source': source,
-                             'archive': str(out / SUBMISSION), 'data': str(data_directory()),
-                             'task_image': plan.get('task_image')})
+                             'archive': str(out / SUBMISSION), 'data': str(data),
+                             'task_image': pin, 'owner': resources.owner, 'sdk_tag': resources.sdk_tag()})
     # Only the controller holds the service credentials. The SDK worker receives paths and pinned metadata.
     allowed = ('PATH', 'LANG', 'LC_ALL', 'VE_REPO_IMAGE', 'VE_EGRESS_PROFILE', 'VE_NETWORK_MODE',
                'VE_UPSTREAM_PROXY', 'https_proxy', 'HTTPS_PROXY', 'PB_DOH_ENDPOINT', 'PB_DOH_JSON_ENDPOINT')
@@ -152,13 +152,6 @@ def evaluate_official(repository, plan, out):
             error = 'evaluation_worker_failed'
     except subprocess.TimeoutExpired:
         error = 'evaluation_worker_timeout'
-    finally:
-        try:
-            remaining = docker('ps', '-aq', '--filter', 'label=' + evaluation_label(out), timeout=30).decode().split()
-        except (OSError, subprocess.SubprocessError):
-            remaining = []
-        if remaining:
-            cleanup('rm', '-f', *remaining)
     if error and not (out / 'summary.json').is_file():
         _, _, expected = lookup(plan['task'])
         summary = {'kind': 'programbench_evaluation', 'status': 'incomplete', 'fully_resolved': False,
@@ -175,15 +168,22 @@ def evaluate_official(repository, plan, out):
 def execute(repository, plan, out, llm):
     action = plan['action']
     if action in ('evaluate', 'pack'):
-        prepare_official(plan['task'], data_directory(), lambda phase: ACTIVE.update(phase=phase),
-                         prepare_test_wheels=action == 'evaluate' and not online_enabled(),
-                         candidate_image=plan.get('task_image'))
-    if action == 'evaluate':
-        return evaluate_official(repository, plan, out)
-    if action == 'pack':
-        source = stage_repository(repository, plan, out)
-        source['task_commit'] = plan['task_commit']
-        return validate_submission(plan['task'], source, data_directory(), out, candidate_image=plan.get('task_image'))
+        ACTIVE['phase'] = 'preparing_task_image'
+        with Resources(data_directory(), plan['task'], plan.get('task_image'), out).lease() as resources:
+            online = online_enabled()
+            data = resources.cache if online else data_directory()
+            pin = resources.ref if '@sha256:' in resources.ref else None
+            prepare_official(plan['task'], data, lambda phase: ACTIVE.update(phase=phase),
+                             prepare_test_wheels=action == 'evaluate' and not online,
+                             candidate_image=pin, managed=online)
+            if action == 'evaluate':
+                resources.summary = evaluate_official(repository, plan, out, resources, data, pin)
+            else:
+                source = stage_repository(repository, plan, out)
+                source['task_commit'] = plan['task_commit']
+                resources.summary = validate_submission(plan['task'], source, data, out, candidate_image=pin,
+                                                        owner=resources.owner)
+            return resources.summary
     if action == 'generate':
         return generate(repository, plan, out, llm)
     return replay_generated(repository, plan, out)
@@ -309,7 +309,7 @@ def issue_result(out, summary):
 def complete_event(event):
     event_id = int(event['event_id'])
     body = event_body(event)
-    native = body.get('runtime_task')
+    native = native_task(body)
     if native is None:
         RUNTIME.ack(event_id, handle(event, body))
         return
@@ -320,7 +320,7 @@ def complete_event(event):
         task_repo, source = native['repository'], native['source']
         base = task_repo['base_revision']
         comment_id = (body.get('comment') or {}).get('id')
-        if (native.get('version') != RUNTIME_PROTOCOL or native.get('phase') != 'native'
+        if (native.get('version') not in (RUNTIME_PROTOCOL, TASK_CONTRACT) or native.get('phase') != 'native'
                 or not native.get('task_id') or native['task_id'] != event.get('delivery_id')
                 or not re.fullmatch(r'[0-9a-f]{64}', native['context_sha256'])
                 or task_repo['id'] != scope or task_repo['full_name'] != repo.name
@@ -347,7 +347,7 @@ def complete_event(event):
                 except (ValueError, OSError):
                     print('Failure analysis attachment unavailable. Issue summary and local report retained.', flush=True)
         result = {
-            'version': RUNTIME_PROTOCOL, 'task_id': native['task_id'],
+            'version': native['version'], 'task_id': native['task_id'],
             'context_sha256': native['context_sha256'], 'base_revision': base,
             'result_comment_id': result_comment_id,
             'message': report['summary'].encode()[:NATIVE_MESSAGE_BYTES].decode(errors='ignore'),
@@ -388,7 +388,9 @@ def keep_alive():
 
 
 def main():
+    retention()
     register()
+    threading.Thread(target=janitor, args=(data_directory(),), daemon=True).start()
     threading.Thread(target=keep_alive, daemon=True).start()
     while True:
         try:

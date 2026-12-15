@@ -1,14 +1,63 @@
 """Run the published ProgramBench evaluator and retain its raw evidence."""
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack
 import gzip
 import json
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from .catalog import LOCK, digest, lookup, metadata_path, test_blobs
+from .catalog import ROOT, LOCK, digest, lookup, metadata_path, test_blobs
 from .docker_io import docker, evaluation_label, official_image, wheel_volume
 from .official_dns import PINGU_DNS_BRANCH, PINGU_RESOLVER, attach_pingu_resolver
+
+
+PACKAGE_INDEXES = ('https://pypi.org/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple',
+                   'https://mirrors.cloud.tencent.com/pypi/simple')
+
+# The controller and the isolated build use different DNS and egress paths.
+# Probe only public dependencies, before mounting any submission or test data.
+INDEX_CHECK = """
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlsplit
+import json, socket, subprocess, sys, tempfile, time
+
+def fetch(index):
+    with tempfile.TemporaryDirectory() as dest:
+        lock = Path(dest) / 'requirements.txt'
+        lock.write_text(sys.argv[1])
+        start = time.monotonic()
+        try:
+            socket.getaddrinfo(urlsplit(index).hostname, 443, type=socket.SOCK_STREAM)
+            subprocess.run([sys.executable, '-m', 'pip', 'download', '--disable-pip-version-check',
+                '--no-cache-dir', '--no-deps', '--require-hashes', '--only-binary=:all:',
+                '--retries', '1', '--timeout', '12', '--index-url', index, '-d', dest, '-r', str(lock)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=35, check=True)
+            return round(time.monotonic() - start, 3)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+indexes = sys.argv[2:]
+with ThreadPoolExecutor(max_workers=3) as pool:
+    print(json.dumps(dict(zip(indexes, pool.map(fetch, indexes)))))
+"""
+
+
+def select_index(egress, image, owner):
+    lock = (ROOT / 'requirements-eval.lock.txt').read_text().splitlines()
+    package = next(row for row in lock if row.startswith('pytest-timeout=='))
+    labels = ['--label', 'verification.owner=' + owner] if owner else []
+    result = json.loads(docker('run', '--rm', '--pull=never', *labels, *egress.args(),
+        '--user', '65534:65534', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        '--pids-limit', '64', '--memory', '512m', '--tmpfs', '/tmp:rw,noexec,nosuid,size=32m',
+        '-e', 'PIP_CONFIG_FILE=/dev/null', '-e', 'PIP_EXTRA_INDEX_URL=', '-e', 'PIP_NO_INDEX=0',
+        '-e', 'PIP_FIND_LINKS=', '-e', 'PIP_TRUSTED_HOST=', '--entrypoint', 'python3', image,
+        '-c', INDEX_CHECK, package, *PACKAGE_INDEXES, timeout=60))
+    reachable = {url: result[url] for url in PACKAGE_INDEXES if isinstance(result.get(url), (int, float))}
+    if not reachable:
+        raise ValueError('No HTTPS package index supplied the locked wheel via the job network after retry.')
+    return min(reachable, key=reachable.get), result
 
 
 PACKAGE_PROBE = '''python3 - <<'PY'
@@ -17,9 +66,12 @@ import json
 import socket
 from urllib.request import urlopen
 
-host = 'pypi.org'
+from urllib.parse import urlsplit
+import os
+index = os.environ['PIP_INDEX_URL'].rstrip('/')
+host = urlsplit(index).hostname
 addresses = sorted({row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)})
-with urlopen('https://pypi.org/simple/pytest-timeout/', timeout=12) as response:
+with urlopen(index + '/pytest-timeout/', timeout=12) as response:
     response.read(64)
     print(json.dumps({'host': host, 'addresses': addresses, 'status': response.status,
                       'tls_verified': True, 'versions': {dist.metadata['Name']: dist.version
@@ -58,21 +110,27 @@ def record_score(result, instance, expected):
 
 
 def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, reference=None, fixture=None,
-             egress=None, candidate_image=None):
+             egress=None, candidate_image=None, owner=None, sdk_tag=None):
     from programbench.eval import eval as sdk
     from programbench.utils.load_data import get_active_branches, get_ignored_branches, get_ignored_tests
 
     entry, instance, expected = lookup(task)
     blobs = test_blobs(data_dir, task)
     image, digests = official_image(task, data_dir, candidate_image=candidate_image)
-    tag = 've-' + image.removeprefix('sha256:')[:24]
-    docker('tag', image, entry['image'] + ':' + tag)
+    if sdk_tag:
+        tag = sdk_tag.rsplit(':', 1)[1]
+        if sdk_tag != 'verification-sdk:' + tag or json.loads(docker('image', 'inspect', sdk_tag))[0]['Id'] != image:
+            raise ValueError('SDK image alias no longer matches the verified image.')
+    else:
+        # Standalone CLI runs have no Agent lease. Scope the alias to this invocation.
+        tag = 've-' + uuid.uuid4().hex
     if network not in {'none', 'bridge'}:
         raise ValueError('Official network must be none or bridge.')
     if egress and (fixture or network != 'none'):
         raise ValueError('Select one official network configuration.')
     network_name = egress.network if egress else fixture['network'] if fixture else network
     resolver = fixture.get('resolver_file') if fixture else None
+    package_index, index_checks = select_index(egress, image, owner) if egress else (None, {})
     warm_go_cache = bool(egress and task in egress.go_cache_tasks)
 
     class ConfiguredEvaluator(sdk.Evaluator):
@@ -147,15 +205,23 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    with (nullcontext(None) if egress else wheel_volume(data_dir)) as volume:
+    with ExitStack() as stack:
+        if not sdk_tag:
+            from .lifecycle import remove_ref
+            alias = 'verification-sdk:' + tag
+            docker('tag', image, alias)
+            stack.callback(remove_ref, alias, image)
+        volume = None if egress else stack.enter_context(wheel_volume(data_dir, owner=owner))
         args = ['--pull', 'never', '--memory', '4g', '--memory-swap', '4g',
                 '--pids-limit', '512', '--cap-drop', 'SYS_PTRACE', '--label', evaluation_label(out)]
+        if owner:
+            args.extend(['--label', 'verification.owner=' + owner])
         if egress:
             constraints = Path(egress.resolver).with_name('pip-constraints.txt')
             args.extend(egress.args(mount_resolver=False))
             args.extend(['--security-opt', 'no-new-privileges',
                          '--mount', f'type=bind,src={constraints},dst=/run/ve-pip-constraints.txt,readonly',
-                         '-e', 'PIP_NO_INDEX=0', '-e', 'PIP_INDEX_URL=https://pypi.org/simple',
+                         '-e', 'PIP_NO_INDEX=0', '-e', f'PIP_INDEX_URL={package_index}',
                          '-e', 'PIP_EXTRA_INDEX_URL=', '-e', 'PIP_FIND_LINKS=', '-e', 'PIP_RETRIES=2',
                          '-e', 'PIP_DEFAULT_TIMEOUT=15', '-e', 'PIP_DISABLE_PIP_VERSION_CHECK=1'])
             if warm_go_cache:
@@ -185,7 +251,7 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
             result = runner(tests_branches=active,
                 tests_by_branch={b: instance['branches'][b]['tests'] for b in active},
                 ignored_tests=get_ignored_tests(instance), ignored_branches=get_ignored_branches(instance),
-                image_name=entry['image'], image_tag=tag, solution_branch='submission',
+                image_name='verification-sdk', image_tag=tag, solution_branch='submission',
                 submission_archive=Path(submission).resolve(), blob_dir=blobs,
                 remove_hashes=instance.get('eval_clean_hashes', []), instance_id=task,
                 docker_cpus=cpus, branch_workers=1, branch_retries=1).run()
@@ -207,7 +273,8 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
     if egress:
         provenance['pytest_parametrize_long_str_id_strategy'] = PYTEST_LONG_ID_STRATEGY
         provenance['network_egress'] = {'type': 'http-connect-and-doh', 'gateway': egress.gateway,
-            'pytest_workers': egress.pytest_workers, 'pypi_index': 'https://pypi.org/simple',
+            'pytest_workers': egress.pytest_workers, 'pypi_index': package_index,
+            'wheel_download_seconds': index_checks,
             'probes': [{'step': row['step'], 'exit_code': row['returncode'], 'output': row['output'][:1600]}
                        for row in result.log if row.get('step') in ('build_egress_probe', 'test_egress_probe', 'fixed_resolver_probe')]}
         if task == 'sheepla__pingu.926d475' and PINGU_DNS_BRANCH in active:

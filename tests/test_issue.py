@@ -64,6 +64,27 @@ def native_pr_event(instruction):
 
 
 class IssueTests(unittest.TestCase):
+    def test_single_task_pr_pins_head_and_binds_reply(self):
+        event = native_pr_event('/status')
+        body = event['body']
+        body['task'].update(body.pop('runtime_task'), version='agent-task/v1')
+        repo = repository()
+        repo.api.return_value = {'state': 'open', 'head': {'repo': {'full_name': NAME}, 'sha': OTHER},
+                                 'base': {'sha': HEAD}}
+        with self.assertRaisesRegex(ValueError, 'PR 头提交'):
+            resolve_source(repo, 9, body)
+        repo.reply.return_value = 22
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'VE_STATE_DIR': tmp}),
+              patch.object(runtime, 'context', return_value=(repo, 7, 9, 'evaluation-bot')),
+              patch.object(runtime.RUNTIME, 'ack') as ack):
+            runtime.complete_event(event)
+            result = ack.call_args.args[1]
+            self.assertEqual('agent-task/v1', result['version'])
+            self.assertEqual(SOLVED, result['base_revision'])
+            self.assertEqual(event['delivery_id'], result['task_id'])
+            self.assertEqual(22, result['result_comment_id'])
+            repo.reply.assert_called_once()
+
     def test_natural_reevaluation_uses_official_evaluate(self):
         action, _ = issue_command(native_event('帮我复评修复后的源码')['body'])
         self.assertEqual('evaluate', action)
@@ -352,8 +373,11 @@ class IssueTests(unittest.TestCase):
             with (patch.object(runtime.RUNTIME, 'platform_url', return_value=BASE),
                   patch('verification.runtime.Repository', return_value=repo),
                   patch('verification.runtime.subprocess.run', side_effect=worker) as execute,
-                  patch('verification.runtime.docker', return_value=b''),
+                  patch('verification.runtime.Resources') as resources,
                   patch('verification.runtime.prepare_official') as prepare):
+                active = resources.return_value.lease.return_value.__enter__.return_value
+                active.owner, active.ref = '1' * 32, 'task:tag'
+                active.sdk_tag.return_value = 'task:temporary'
                 one = runtime.handle(event)
                 repo.default_head.return_value = OTHER
                 two = runtime.handle(event)

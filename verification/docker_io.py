@@ -112,7 +112,7 @@ def isolated_fixture(data_dir, task):
 
 
 @contextmanager
-def wheel_volume(data_dir):
+def wheel_volume(data_dir, *, owner=None):
     folder = Path(data_dir) / 'wheels'
     lock = ROOT / 'requirements-eval.lock.txt'
     from .catalog import digest
@@ -129,10 +129,11 @@ def wheel_volume(data_dir):
         raise ValueError(f'Offline dependencies do not match {lock.name}.')
     volume = 've-wheels-' + uuid.uuid4().hex[:16]
     helper = None
-    docker('volume', 'create', volume)
+    labels = ['--label', 'verification.owner=' + owner] if owner else []
+    docker('volume', 'create', *labels, volume)
     try:
         # Only the checksum-verified release artifacts are staged in the named volume.
-        helper = docker('create', '--pull', 'never', '--network', 'none', '--mount',
+        helper = docker('create', *labels, '--pull', 'never', '--network', 'none', '--mount',
                         f'type=volume,src={volume},dst=/wheels', os.getenv('VE_REPO_IMAGE', 'python:3.12-slim'), 'sleep', '600').decode()
         docker('start', helper)
         for wheel in wheels:
