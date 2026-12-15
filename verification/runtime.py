@@ -11,10 +11,10 @@ import threading
 import time
 
 from .catalog import LOCK, ROOT, digest, lookup, tasks
-from .devstar import DevStarEvents, RUNTIME_PROTOCOL
+from .devstar import DevStarEvents, RUNTIME_PROTOCOL, TASK_CONTRACT
 from .docker_io import docker, evaluation_label
 from .failure_analysis import issue_feedback, make_analysis, replay_failures, write_analysis
-from .issue import issue_command, pull_request_number, resolve_plan
+from .issue import issue_command, native_task, pull_request_number, resolve_plan
 from .network import online_enabled
 from .repository import Repository, SHA
 from .repository_generation import build_command, generate_repository
@@ -309,7 +309,7 @@ def issue_result(out, summary):
 def complete_event(event):
     event_id = int(event['event_id'])
     body = event_body(event)
-    native = body.get('runtime_task')
+    native = native_task(body)
     if native is None:
         RUNTIME.ack(event_id, handle(event, body))
         return
@@ -320,7 +320,7 @@ def complete_event(event):
         task_repo, source = native['repository'], native['source']
         base = task_repo['base_revision']
         comment_id = (body.get('comment') or {}).get('id')
-        if (native.get('version') != RUNTIME_PROTOCOL or native.get('phase') != 'native'
+        if (native.get('version') not in (RUNTIME_PROTOCOL, TASK_CONTRACT) or native.get('phase') != 'native'
                 or not native.get('task_id') or native['task_id'] != event.get('delivery_id')
                 or not re.fullmatch(r'[0-9a-f]{64}', native['context_sha256'])
                 or task_repo['id'] != scope or task_repo['full_name'] != repo.name
@@ -347,7 +347,7 @@ def complete_event(event):
                 except (ValueError, OSError):
                     print('Failure analysis attachment unavailable. Issue summary and local report retained.', flush=True)
         result = {
-            'version': RUNTIME_PROTOCOL, 'task_id': native['task_id'],
+            'version': native['version'], 'task_id': native['task_id'],
             'context_sha256': native['context_sha256'], 'base_revision': base,
             'result_comment_id': result_comment_id,
             'message': report['summary'].encode()[:NATIVE_MESSAGE_BYTES].decode(errors='ignore'),

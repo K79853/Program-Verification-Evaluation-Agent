@@ -59,11 +59,21 @@ def command(line):
     return action, spec
 
 
+def native_task(body):
+    # Legacy events have both an instruction-only task and a runtime_task.
+    if 'runtime_task' in body:
+        return body['runtime_task']
+    task = body.get('task') or {}
+    if task.get('phase') == 'native' and task.get('version') == TASK_CONTRACT:
+        return task
+    return None
+
+
 def task_instruction(body):
     task = body.get('task') or {}
     if task.get('version') == TASK_CONTRACT:
         return (task.get('instruction') or '').strip()
-    native = body.get('runtime_task') or {}
+    native = native_task(body) or {}
     if native.get('version') == RUNTIME_PROTOCOL and native.get('phase') == 'native':
         return (native.get('goal') or '').strip()
     if body.get('source_event') in ('issue_comment', 'pull_request_comment'):
@@ -209,7 +219,7 @@ def resolve_source(repository, issue, body, *, requested_commit=None, requested_
     comment = body.get('comment') or {}
     ref = (requested_commit or requested_revision(repository, task_instruction(body))
            or requested_revision(repository, comment.get('body') or ''))
-    native = body.get('runtime_task') or {}
+    native = native_task(body) or {}
     if ref is None and find_delivery:
         issue_body = (body.get('issue') or {}).get('body')
         if issue_body is None and isinstance(native.get('context'), dict):
@@ -255,7 +265,7 @@ def resolve_pull_source(repository, number, body, requested_commit, requested_ta
     if (pull.get('state') != 'open' or (head.get('repo') or {}).get('full_name') != repository.name
             or not SHA.fullmatch(ref) or not SHA.fullmatch(task_ref)):
         raise ValueError('评测需要同仓、开放且具有有效头提交的 PR。')
-    native = body.get('runtime_task') or {}
+    native = native_task(body) or {}
     event_ref = (native.get('repository') or {}).get('base_revision')
     if any(pinned and pinned != ref for pinned in (requested_commit, event_ref)):
         raise ValueError('PR 头提交与请求不一致，请在 PR 对当前提交重新发起评测。')
