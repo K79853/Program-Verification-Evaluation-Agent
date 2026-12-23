@@ -24,8 +24,7 @@ class ResourceTests(unittest.TestCase):
         self.calls = []
         for ctx in (patch.object(lc, 'official_ref', return_value=PIN),
                     patch.object(lc, 'docker', side_effect=self.docker),
-                    patch.object(lc.time, 'time', side_effect=lambda: self.clock),
-                    patch.dict(os.environ, VE_RESOURCE_TTL_SECONDS='20')):
+                    patch.object(lc.time, 'time', side_effect=lambda: self.clock)):
             ctx.start()
             self.addCleanup(ctx.stop)
 
@@ -66,33 +65,26 @@ class ResourceTests(unittest.TestCase):
             self.assertFalse(lc.all_pass({**PASS, **change}))
         self.assertFalse(lc.all_pass({}))
 
-    def test_retention_refresh_restart_and_expiry(self):
-        with self.run_for().lease() as first:
-            tag = first.sdk_tag()
-            first.cache.mkdir()
-            (first.cache / 'blob').write_text('test')
-        self.clock += 17
-        with self.run_for().lease() as second:
-            self.assertEqual(tag, second.sdk_tag())
-            self.clock += 60
-            lc.sweep(self.root)
-            self.assertTrue(first.cache.exists())
-        lc.sweep(self.root, self.clock + 19)
-        self.assertIn(PIN, self.images)
-        lc.sweep(self.root, self.clock + 20)
-        self.assertFalse(self.images)
-        self.assertFalse(first.cache.exists())
-        self.assertTrue((first.out / 'resources.json').is_file())
+    def test_failed_score_and_pack_release_immediately(self):
+        for status in ('incomplete', 'build_failed', 'scored', 'packed'):
+            with self.subTest(status=status):
+                with self.run_for().lease() as job:
+                    job.sdk_tag()
+                    job.cache.mkdir()
+                    (job.cache / 'blob').write_text('test')
+                    job.summary = {'status': status}
+                    lc.sweep(self.root, self.clock + 99)
+                    self.assertTrue(job.cache.exists())
+                self.assertFalse(job.cache.exists())
+                self.assertFalse(self.images)
+                self.assertTrue((job.out / 'resources.json').is_file())
 
-    def test_shared_ref_released_only_after_last_client(self):
-        with self.run_for(3).lease() as a:
-            tag = a.sdk_tag()
-        with self.run_for(4).lease() as b:
-            b.summary = PASS
-        self.assertIn(tag, self.images)
-        with self.run_for(3).lease() as a:
-            a.summary = PASS
-        self.assertEqual({}, self.images)
+    def test_respects_preexisting_active_lease(self):
+        with self.run_for().lease() as job:
+            job.record['leases']['other'] = self.clock + 17
+        self.assertIn(PIN, self.images)
+        lc.sweep(self.root, self.clock + 17)
+        self.assertFalse(self.images)
 
     def test_preexisting_image_and_foreign_tag_untouched(self):
         self.images[PIN] = IMAGE
@@ -113,7 +105,8 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(self.images, {PIN:IMAGE, 'owner:tag':IMAGE})
 
     def test_worker_crash_and_failed_delete_retry(self):
-        with self.assertRaises(RuntimeError), self.run_for().lease() as a:
+        with (self.assertRaises(RuntimeError), patch.object(lc, 'remove_ref', side_effect=OSError),
+              self.run_for().lease() as a):
             a.sdk_tag()
             raise RuntimeError('stopped')
         self.assertIn(PIN, self.images)
@@ -127,3 +120,57 @@ class ResourceTests(unittest.TestCase):
         error = subprocess.CalledProcessError(1, 'docker', stderr=b'daemon offline')
         with patch.object(lc, 'docker', side_effect=error), self.assertRaises(subprocess.CalledProcessError):
             lc.inspect_image(PIN)
+
+    def test_failed_evaluation_keeps_only_inputs_and_releases_per_pr(self):
+        failed = dict(PASS, passed=2, fully_resolved=False)
+        for pr in [2, 3]:
+            with self.run_for(pr).lease() as job:
+                tag = job.sdk_tag()
+                job.cache.mkdir(exist_ok=True)
+                (job.cache / 'blobs').mkdir(exist_ok=True)
+                (job.cache / 'official.ext4').touch()
+                job.summary = failed
+            self.assertNotIn(tag, self.images)
+            self.assertFalse((job.cache / 'official.ext4').exists())
+            self.assertTrue((job.cache / 'blobs').is_dir())
+        for pr in [2, 3]:
+            with self.run_for(pr).lease() as job:
+                self.assertFalse(job.audit['pulled'])
+                job.summary = PASS
+            self.assertEqual(PIN in self.images, pr == 2)
+        self.assertFalse(job.cache.exists())
+
+    def test_only_source_failure_extends_expiry(self):
+        with patch.dict(os.environ, VE_EVALUATE_CACHE_TTL='60'):
+            with self.run_for().lease() as job:
+                job.summary = dict(PASS, status='incomplete', error_code='compile_failed')
+            self.assertEqual(160, job.audit['cleanup']['expires'])
+            self.clock = 150
+            with self.run_for().lease() as job:
+                job.summary = dict(PASS, status='incomplete', error_code='evaluation_worker_timeout')
+            self.assertEqual(160, job.audit['cleanup']['expires'])
+            lc.sweep(self.root, 160)
+            self.assertFalse(self.images)
+
+    def test_zero_ttl_or_oversized_cache(self):
+        for config in ({'VE_EVALUATE_CACHE_TTL': '0'}, {'VE_EVALUATE_CACHE_MAX_BYTES': '1'}):
+            with patch.dict(os.environ, config), self.run_for().lease() as job:
+                folder = job.cache / 'blobs'
+                folder.mkdir(parents=True)
+                (folder / 'input').write_bytes(b'xx')
+                job.summary = dict(PASS, passed=2, fully_resolved=False)
+            self.assertFalse(self.images)
+            self.assertFalse(job.cache.exists())
+
+    def test_evict_oldest_unlocked_lease_and_keep_an_active_job(self):
+        with patch.dict(os.environ, VE_EVALUATE_CACHE_MAX_BYTES='3'):
+            root = lc.engine_root(self.root)
+            for i in range(3):
+                folder = root / str(i)
+                folder.mkdir(parents=True)
+                lc.write(folder / 'state.json', dict(leases={'x': 200}, pending=[], used=i, bytes=2))
+            with lc.locked(root / '0'):
+                lc.sweep(self.root)
+                self.assertTrue((root / '0/state.json').exists())
+                self.assertFalse((root / '1/state.json').exists())
+                self.assertTrue((root / '2/state.json').exists())

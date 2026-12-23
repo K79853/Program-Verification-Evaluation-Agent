@@ -1,18 +1,15 @@
 FROM python:3.12-slim-bookworm AS native
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential cmake autoconf automake libtool pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+COPY .devstar/terminal-deps.sh /tmp/terminal-deps.sh
+RUN sh /tmp/terminal-deps.sh build-essential cmake autoconf automake libtool pkg-config && rm /tmp/terminal-deps.sh
 
 FROM golang:1.23-bookworm AS go
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
-    && rm -rf /var/lib/apt/lists/*
+COPY .devstar/terminal-deps.sh /tmp/terminal-deps.sh
+RUN sh /tmp/terminal-deps.sh python3 && rm /tmp/terminal-deps.sh
 
 FROM rust:1-bookworm AS rust
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && rustup component add llvm-tools-preview
+COPY .devstar/terminal-deps.sh /tmp/terminal-deps.sh
+RUN sh /tmp/terminal-deps.sh python3 && rm /tmp/terminal-deps.sh \
+    && (RUSTUP_DIST_SERVER=https://mirrors.tuna.tsinghua.edu.cn/rustup timeout 45 rustup component add llvm-tools-preview \
+        || rustup component add llvm-tools-preview)
 
 FROM native AS default

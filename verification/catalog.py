@@ -1,12 +1,17 @@
 """Resolve SDK tasks lazily and cache checksums from a fixed official snapshot."""
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
+import math
 import hashlib
 from importlib.metadata import version
 import json
 from pathlib import Path
 import re
 import shutil
-from urllib.request import Request, urlopen
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from http.client import HTTPException
 from tempfile import TemporaryDirectory
 
@@ -85,66 +90,184 @@ def metadata_pin(task_id):
 
 HUB = 'https://huggingface.co'
 MIRROR = 'https://hf-mirror.com'
+MIRRORS = (MIRROR, 'https://alpha.hf-mirror.com', 'https://beta.hf-mirror.com')
+SOURCES = (*MIRRORS, HUB)
 HEADERS = {'User-Agent': 'DevStar-Evaluate-Agent/1'}
 
 
-def pinned_metadata(task_id, entry, names):
+class SnapshotRedirect(HTTPRedirectHandler):
+    """A mirror can send a 308 to the primary site. Try other mirrors first."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if target.scheme != 'https' or target.username is not None:
+            raise HTTPError(req.full_url, 403, 'Unsafe redirect', headers, fp)
+        if req.host != 'huggingface.co' and target.hostname == 'huggingface.co':
+            raise HTTPError(req.full_url, code, 'Deferred origin redirect', headers, fp)
+        # Large public artifacts may be delivered via a signed CDN URL.
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def urlopen(request, *, timeout):
+    return build_opener(SnapshotRedirect()).open(request, timeout=timeout)
+
+
+class SnapshotUnavailable(ValueError):
+    """An official test dependency could not be verified. No score is available."""
+
+
+BACKOFF = (5, 15, 30, 60)
+
+
+def retry_after(headers):
+    value = (headers or {}).get('Retry-After')
+    if not value:
+        return None
+    try:
+        if value.isascii() and value.isdigit():
+            return int(value) if len(value) <= 9 else 10**9
+        return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+class DownloadWindow:
+    """Share backoff and per-host cooldowns across the files of one snapshot."""
+
+    def __init__(self):
+        self.wait_left = 120
+        self.next_try = {}
+        self.failures = {}
+        self.preferred = None
+
+
+def verified_fetch(endpoints, label, attempt, *, window=None):
+    # Don't stall an available alternative while a rate-limited host cools down.
+    window = window or DownloadWindow()
+    pending = dict.fromkeys(endpoints, 0)
+    if window.preferred in pending:
+        pending = {window.preferred: 0, **pending}
+    counts = pending.copy()
+    while pending:
+        now = time.monotonic()
+        ready = [url for url in pending if window.next_try.get(url, 0) <= now]
+        if not ready:
+            wake = min(window.next_try[url] for url in pending)
+            delay = math.ceil(wake - now)
+            if delay > window.wait_left:
+                break
+            time.sleep(delay)
+            window.wait_left -= delay
+            ready = [url for url in pending if window.next_try[url] <= now + delay]
+        for endpoint in ready:
+            if endpoint not in pending:
+                continue
+            n = pending.pop(endpoint)
+            counts[endpoint] += 1
+            transient, hinted, limited = True, None, False
+            try:
+                result = attempt(endpoint)
+                if endpoint in MIRRORS:
+                    window.preferred = endpoint
+                return result
+            except HTTPError as exc:
+                window.failures[endpoint] = f'HTTP {exc.code}'
+                transient = exc.code in (408, 429) or 500 <= exc.code < 600
+                hinted = retry_after(exc.headers)
+                limited = exc.code == 429 and endpoint in MIRRORS
+                exc.close()
+            except (OSError, HTTPException, json.JSONDecodeError) as exc:
+                window.failures[endpoint] = type(getattr(exc, 'reason', exc)).__name__
+            except (ValueError, KeyError, TypeError, AttributeError):
+                window.failures[endpoint] = 'manifest or checksum mismatch'
+                transient = False
+            if transient:
+                delay = hinted if hinted is not None else BACKOFF[min(n, len(BACKOFF)-1)]
+                window.next_try[endpoint] = time.monotonic() + delay
+                if limited:
+                    # Respect one cooldown across the mirror's subdomains.
+                    for peer in MIRRORS:
+                        if peer != endpoint:
+                            pending.pop(peer, None)
+                            window.failures[peer] = 'deferred after mirror HTTP 429'
+                            window.next_try[peer] = max(window.next_try.get(peer, 0), window.next_try[endpoint])
+                if n < len(BACKOFF):
+                    pending[endpoint] = n + 1
+    detail = ', '.join(f"{url.split('://')[-1]} {window.failures[url]} ({counts[url]} requests)"
+                       for url in endpoints if counts[url] or url in pending)
+    raise SnapshotUnavailable(f'Unable to verify {label} ({detail}).')
+
+
+def pinned_metadata(task_id, entry, names, *, window=None):
     # Trust only digests captured from the pinned official SDK snapshot.
     pin = metadata_pin(task_id)
     if not pin:
         raise ValueError('No trusted snapshot digest for the mirror.')
-    for endpoint in (HUB, MIRROR):
+
+    def attempt(endpoint):
         url = (f"{endpoint}/api/datasets/{LOCK['test_repository']}/tree/"
                f"{LOCK['test_revision']}/{task_id}/tests")
-        try:
-            with urlopen(Request(url, headers=HEADERS), timeout=6 if endpoint == HUB else 30) as response:
-                files = {f['path']: f for f in json.load(response) if f.get('type') == 'file'}
-            archives = {}
-            # Match the official get_paths_info request order, not the listing order.
-            for name, branch in names.items():
-                item = files[name]
-                checksum = {'sha256': item['lfs']['oid']} if item.get('lfs') else {'git_blob_sha1': item['oid']}
-                archives[branch] = {'size': item['size'], **checksum}
-            record = validate_metadata({'source': LOCK, 'task': entry, 'archives': archives}, entry)
-            if hashlib.sha256((json.dumps(record, indent=2) + '\n').encode()).hexdigest() != pin:
-                raise ValueError('Test metadata differs from the official snapshot.')
-            return record
-        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
-            if endpoint == MIRROR:
-                raise ValueError('Unable to verify pinned test metadata.') from exc
+        with urlopen(Request(url, headers=HEADERS), timeout=6 if endpoint == HUB else 30) as response:
+            files = {f['path']: f for f in json.load(response) if f.get('type') == 'file'}
+        archives = {}
+        # Match the official get_paths_info request order, not the listing order.
+        for name, branch in names.items():
+            item = files[name]
+            checksum = {'sha256': item['lfs']['oid']} if item.get('lfs') else {'git_blob_sha1': item['oid']}
+            archives[branch] = {'size': item['size'], **checksum}
+        record = validate_metadata({'source': LOCK, 'task': entry, 'archives': archives}, entry)
+        if hashlib.sha256((json.dumps(record, indent=2) + '\n').encode()).hexdigest() != pin:
+            raise ValueError('Test metadata differs from the official snapshot.')
+        return record
+
+    return verified_fetch(SOURCES, 'pinned test metadata', attempt, window=window)
 
 
-def fetch_archive(task_id, target, expected, endpoints):
-    for endpoint in endpoints:
+def fetch_archive(task_id, target, expected, endpoints, *, window=None):
+    def attempt(endpoint):
         url = (f"{endpoint}/datasets/{LOCK['test_repository']}/resolve/"
                f"{LOCK['test_revision']}/{task_id}/tests/{target.name}")
-        try:
-            with TemporaryDirectory(dir=target.parent) as staging:
-                temporary = Path(staging) / target.name
-                with urlopen(Request(url, headers=HEADERS), timeout=12 if endpoint == HUB else 60) as response:
-                    with temporary.open('wb') as output:
-                        shutil.copyfileobj(response, output)
-                if not matches(temporary, expected):
-                    raise ValueError('Archive checksum mismatch.')
-                temporary.replace(target)
-                return endpoint
-        except (OSError, HTTPException, ValueError) as exc:
-            last_error = exc
-    raise ValueError(f'Unable to verify test archive: {target.name}') from last_error
+        with TemporaryDirectory(dir=target.parent) as staging:
+            temporary = Path(staging) / target.name
+            with urlopen(Request(url, headers=HEADERS), timeout=12 if endpoint == HUB else 60) as response:
+                with temporary.open('wb') as output:
+                    remaining = expected['size']
+                    while chunk := response.read(min(remaining + 1, 1024 * 1024)):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise ValueError('Oversized archive.')
+                        output.write(chunk)
+                    if remaining:
+                        raise HTTPException('Short read.')
+            if not matches(temporary, expected):
+                raise ValueError('Archive checksum mismatch.')
+            temporary.replace(target)
+            return endpoint
+
+    return verified_fetch(endpoints, 'test archive: ' + target.name, attempt, window=window)
 
 
-def task_metadata(data_dir, task_id, *, prepare=False, cache_only=False):
+def task_metadata(data_dir, task_id, *, prepare=False, cache_only=False, seed=None, window=None):
     entry, _, _ = lookup(task_id)
     path = metadata_path(data_dir, task_id)
-    if path.is_file():
+    if path.is_file() and not path.is_symlink():
         try:
             pin = metadata_pin(task_id)
             if pin and digest(path) != pin:
                 raise ValueError('Invalid cached metadata digest.')
             return validate_metadata(json.loads(path.read_text()), entry)
-        except (ValueError, TypeError):
-            if not prepare or cache_only:
+        except (ValueError, TypeError, OSError):
+            if not prepare or (cache_only and seed is None):
                 raise ValueError('Invalid cached task metadata. Run online prepare again.') from None
+    if prepare and seed is not None:
+        # Only import externally stored manifests when this release pins their digest.
+        if metadata_pin(task_id):
+            try:
+                record = task_metadata(seed, task_id)
+            except (OSError, ValueError):
+                pass
+            else:
+                return publish_metadata(path, record)
     if not prepare or cache_only:
         raise ValueError(f'Missing task metadata for {task_id}. Run online prepare once, then retry offline.')
 
@@ -152,9 +275,19 @@ def task_metadata(data_dir, task_id, *, prepare=False, cache_only=False):
 
     names = {f'{task_id}/tests/{branch}.tar.gz': branch for branch in entry['branches']}
     if metadata_pin(task_id):
-        return publish_metadata(path, pinned_metadata(task_id, entry, names))
-    files = HfApi(token=False).get_paths_info(LOCK['test_repository'], list(names),
-                    repo_type='dataset', revision=LOCK['test_revision'])
+        return publish_metadata(path, pinned_metadata(task_id, entry, names, window=window))
+    # Without a local pin only the authoritative API may establish the checksums.
+    def official_listing(endpoint):
+        try:
+            return HfApi(endpoint=endpoint, token=False).get_paths_info(
+                LOCK['test_repository'], list(names), repo_type='dataset', revision=LOCK['test_revision'])
+        except Exception as exc:
+            response = getattr(exc, 'response', None)
+            if response is not None:
+                raise HTTPError(endpoint, response.status_code, '', response.headers, None) from None
+            raise OSError('Metadata request failed') from None
+
+    files = verified_fetch((HUB,), 'official metadata', official_listing, window=window)
     archives = {}
     for file in files:
         if not isinstance(file, RepoFile) or file.path not in names:
@@ -177,7 +310,7 @@ def publish_metadata(path, record):
 
 
 def matches(path, expected):
-    if not path.is_file() or path.stat().st_size != expected['size']:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != expected['size']:
         return False
     if 'sha256' in expected:
         return digest(path) == expected['sha256']
@@ -198,32 +331,36 @@ def test_blobs(data_dir, task_id):
     return path
 
 
-def prepare_blobs(data_dir, task_id, cache_only=False, *, download_cache=None):
-    from huggingface_hub import hf_hub_download
+def import_blob(source, target, expected):
+    # Copy instead of linking: releasing the writable task cache must not affect the seed.
+    try:
+        if not matches(source, expected):
+            return False
+        with TemporaryDirectory(dir=target.parent) as staging:
+            temporary = Path(staging) / target.name
+            shutil.copyfile(source, temporary)
+            if not matches(temporary, expected):
+                return False
+            temporary.replace(target)
+        return True
+    except OSError:
+        return False
 
-    record = task_metadata(data_dir, task_id, prepare=True, cache_only=cache_only)
+
+def prepare_blobs(data_dir, task_id, cache_only=False, *, seed=None):
+    window = DownloadWindow()
+    record = task_metadata(data_dir, task_id, prepare=True, cache_only=cache_only, seed=seed, window=window)
     folder = Path(data_dir) / 'blobs' / task_id / 'tests'
     folder.mkdir(parents=True, exist_ok=True)
-    pinned = metadata_pin(task_id)
-    endpoints = (HUB, MIRROR)
     for branch, expected in record['archives'].items():
         target = folder / (branch + '.tar.gz')
         if matches(target, expected):
             continue
-        if pinned and not cache_only:
-            used = fetch_archive(task_id, target, expected, endpoints)
-            print(f'Verified {target.name} from {used}', flush=True)
-            endpoints = (used, MIRROR if used == HUB else HUB)
+        if seed is not None and import_blob(Path(seed) / target.relative_to(data_dir), target, expected):
+            print(f'Reused verified snapshot file {target.name}', flush=True)
             continue
-        source = Path(hf_hub_download(repo_id=LOCK['test_repository'], repo_type='dataset',
-            revision=LOCK['test_revision'], filename=f'{task_id}/tests/{target.name}',
-            local_files_only=cache_only, token=False, cache_dir=download_cache))
-        if not matches(source, expected):
-            raise ValueError(f'Official download failed checksum: {task_id}/{branch}')
-        with TemporaryDirectory(dir=folder) as staging:
-            temporary = Path(staging) / target.name
-            shutil.copyfile(source, temporary)
-            if not matches(temporary, expected):
-                raise ValueError(f'Official staged archive failed checksum: {task_id}/{branch}')
-            temporary.replace(target)
+        if cache_only:
+            raise ValueError(f'Missing or invalid official test bundle {task_id}/{branch}.')
+        used = fetch_archive(task_id, target, expected, SOURCES, window=window)
+        print(f'Verified {target.name} from {used}', flush=True)
     return test_blobs(data_dir, task_id)

@@ -49,7 +49,7 @@ class DevStarEvents:
         return json.loads(raw) if raw else None
 
     def register(self, registration):
-        self.request('/-/agent-services/instances/register', registration)
+        return self.request('/-/agent-services/instances/register', registration)
 
     def next_event(self):
         return self.request('/-/agent-services/instances/next-event')

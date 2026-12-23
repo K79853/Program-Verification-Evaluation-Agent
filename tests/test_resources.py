@@ -159,7 +159,7 @@ class ResourceTests(unittest.TestCase):
             lock = root / 'lock.txt'
             lock.write_text('example==1 --hash=sha256:' + checksum + '\n')
             with patch.object(resources.urllib.request, 'urlopen', side_effect=[
-                    io.BytesIO(json.dumps(release).encode()), io.BytesIO(payload)]):
+                    TimeoutError(), TimeoutError(), io.BytesIO(json.dumps(release).encode()), io.BytesIO(payload)]):
                 resources.download_dependencies(lock, root / 'download')
             self.assertEqual((root / 'download/example-1.tar.gz').read_bytes(), payload)
 
@@ -168,7 +168,20 @@ class ResourceTests(unittest.TestCase):
             root = Path(folder)
             lock = root / 'lock.txt'
             lock.write_text('example==1 --hash=sha256:' + '0' * 64 + '\n')
-            with patch.object(resources.urllib.request, 'urlopen', return_value=io.BytesIO(b'{"urls": []}')) as fetch:
+            with patch.object(resources.urllib.request, 'urlopen', side_effect=[
+                    io.BytesIO(b''), io.BytesIO(b''), io.BytesIO(b'{"urls": []}')]) as fetch:
                 with self.assertRaisesRegex(ValueError, 'unavailable'):
                     resources.download_dependencies(lock, root / 'download')
-                self.assertEqual(fetch.call_count, 1)
+                self.assertEqual(fetch.call_count, 3)
+
+    def test_mirror_artifacts_require_locked_bytes_and_known_host(self):
+        sha = hashlib.sha256(b'good').hexdigest()
+        links = (f'<a href="https://elsewhere.invalid/a.whl#sha256={sha}"></a>'
+                 f'<a href="../../packages/valid.whl#sha256={sha}"></a>').encode()
+        with TemporaryDirectory() as folder, patch.object(resources.urllib.request, 'urlopen',
+                side_effect=map(io.BytesIO, [links, b'evil', links, b'good'])) as fetch:
+            self.assertTrue(resources.from_mirrors('test', sha, Path(folder)))
+            self.assertEqual((Path(folder) / 'valid.whl').read_bytes(), b'good')
+            self.assertEqual(fetch.call_count, 4)
+            self.assertNotIn('elsewhere.invalid', str(fetch.call_args_list))
+            self.assertNotIn('pypi.org', str(fetch.call_args_list))

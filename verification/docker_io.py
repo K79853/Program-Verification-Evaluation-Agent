@@ -11,10 +11,17 @@ import uuid
 import warnings
 
 from .catalog import LOCK, ROOT, lookup
+from .executor import EngineUnavailable, pull_error
 
 
 def docker(*args, timeout=90, **kwargs):
-    return subprocess.run(['docker', *map(str, args)], capture_output=True, timeout=timeout, check=True, **kwargs).stdout.strip()
+    try:
+        return subprocess.run(['docker', *map(str, args)], capture_output=True, timeout=timeout,
+                              check=True, **kwargs).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        if args[0] == 'pull':
+            raise EngineUnavailable(pull_error(error.stderr)) from None
+        raise
 
 
 def cleanup(*args):

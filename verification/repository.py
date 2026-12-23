@@ -24,14 +24,14 @@ class Repository:
         self.token = token
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
-    def request(self, path, *, limit=2 * 1024 * 1024, optional=False, payload=None, upload=None):
+    def request(self, path, *, limit=2 * 1024 * 1024, optional=False, payload=None, upload=None, attachment=False):
         if not path.startswith('/') and path != '':
             raise ValueError('Invalid repository API path.')
-        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+        data = None if payload is None else json.dumps(payload).encode()
         content_type = 'application/json'
         if upload is not None:
             data, content_type = upload
-        request = urllib.request.Request(self.base + path, data=data,
+        request = urllib.request.Request((self.platform if attachment else self.base) + path, data=data,
             headers={'Authorization': 'token ' + self.token, 'Content-Type': content_type})
         try:
             with self.opener.open(request, timeout=75) as response:
@@ -73,10 +73,17 @@ class Repository:
         if any(row['name'] == archive.name for row in self.api(path)):
             return
         boundary = uuid4().hex
-        prefix = (f'--{boundary}\r\nContent-Disposition: form-data; name="attachment"; filename="failure-analysis.zip"\r\n'
+        prefix = (f'--{boundary}\r\nContent-Disposition: form-data; name="attachment"; filename="{archive.name}"\r\n'
                   'Content-Type: application/zip\r\n\r\n').encode()
         data = prefix + archive.read_bytes() + f'\r\n--{boundary}--\r\n'.encode()
         self.request(path, upload=(data, f'multipart/form-data; boundary={boundary}'))
+
+    def evidence(self, comment_id, limit, name='evaluation-evidence.zip'):
+        rows = self.api(f'/issues/comments/{int(comment_id)}/assets')
+        ids = [row.get('uuid') for row in rows if row.get('name') == name]
+        if len(ids) != 1 or not re.fullmatch('[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}', ids[0] or ''):
+            raise ValueError('该回帖缺少唯一的评测证据附件。')
+        return self.request('/attachments/' + ids[0], limit=limit, attachment=True)
 
     def file(self, path, ref, *, limit=2 * 1024 * 1024, optional=False):
         if not SHA.fullmatch(ref):

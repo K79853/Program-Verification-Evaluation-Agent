@@ -3,17 +3,20 @@ from collections import Counter
 from contextlib import ExitStack
 import gzip
 import json
+import re
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
+from . import elf
 from .catalog import ROOT, LOCK, digest, lookup, metadata_path, test_blobs
 from .docker_io import docker, evaluation_label, official_image, wheel_volume
 from .official_dns import PINGU_DNS_BRANCH, PINGU_RESOLVER, attach_pingu_resolver
 
 
-PACKAGE_INDEXES = ('https://pypi.org/simple', 'https://pypi.tuna.tsinghua.edu.cn/simple',
-                   'https://mirrors.cloud.tencent.com/pypi/simple')
+PACKAGE_INDEXES = ('https://pypi.tuna.tsinghua.edu.cn/simple', 'https://mirrors.cloud.tencent.com/pypi/simple',
+                   'https://pypi.org/simple')
 
 # The controller and the isolated build use different DNS and egress paths.
 # Probe only public dependencies, before mounting any submission or test data.
@@ -39,9 +42,30 @@ def fetch(index):
             return None
 
 indexes = sys.argv[2:]
-with ThreadPoolExecutor(max_workers=3) as pool:
-    print(json.dumps(dict(zip(indexes, pool.map(fetch, indexes)))))
+with ThreadPoolExecutor(max_workers=2) as pool:
+    times = dict(zip(indexes[:-1], pool.map(fetch, indexes[:-1])))
+if not any(t is not None for t in times.values()):
+    times[indexes[-1]] = fetch(indexes[-1])
+print(json.dumps(times))
 """
+
+
+def check_identity(summary):
+    candidate = summary['source'].get('binary') or summary['source'].get('script')
+    if not candidate:
+        return
+    actual = summary.get('built_executable_sha256')
+    if (actual or summary['status'] == 'scored') and actual != candidate['sha256']:
+        summary.update(status='incomplete', fully_resolved=False, passed=0, failed_tests=[],
+                       error_code='candidate_mismatch', reason='被测程序与 PR 中的候选文件摘要不一致，已拒绝计分。')
+
+
+def direct_command(binary):
+    sha = binary['sha256']
+    if not re.fullmatch('[0-9a-f]{64}', sha):
+        raise ValueError('无效的候选 ELF 摘要。')
+    return (f"test -f ./{elf.PAYLOAD} && test ! -L ./{elf.PAYLOAD} && "
+            f"echo '{sha}  ./{elf.PAYLOAD}' | sha256sum -c - && mv ./{elf.PAYLOAD} ./executable")
 
 
 def select_index(egress, image, owner):
@@ -53,11 +77,11 @@ def select_index(egress, image, owner):
         '--pids-limit', '64', '--memory', '512m', '--tmpfs', '/tmp:rw,noexec,nosuid,size=32m',
         '-e', 'PIP_CONFIG_FILE=/dev/null', '-e', 'PIP_EXTRA_INDEX_URL=', '-e', 'PIP_NO_INDEX=0',
         '-e', 'PIP_FIND_LINKS=', '-e', 'PIP_TRUSTED_HOST=', '--entrypoint', 'python3', image,
-        '-c', INDEX_CHECK, package, *PACKAGE_INDEXES, timeout=60))
+        '-c', INDEX_CHECK, package, *PACKAGE_INDEXES, timeout=90))
     reachable = {url: result[url] for url in PACKAGE_INDEXES if isinstance(result.get(url), (int, float))}
     if not reachable:
         raise ValueError('No HTTPS package index supplied the locked wheel via the job network after retry.')
-    return min(reachable, key=reachable.get), result
+    return min(reachable, key=lambda url: (url == PACKAGE_INDEXES[-1], reachable[url])), result
 
 
 PACKAGE_PROBE = '''python3 - <<'PY'
@@ -115,8 +139,17 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
     from programbench.utils.load_data import get_active_branches, get_ignored_branches, get_ignored_tests
 
     entry, instance, expected = lookup(task)
+    binary = (reference or {}).get('binary')
+    if binary and (reference.get('source_kind') != 'binary' or reference.get('submission_sha256') != digest(submission)
+                   or binary['sha256'] in instance.get('eval_clean_hashes', [])):
+        raise ValueError('ELF 归档校验失败或程序在官方排除列表中。')
     blobs = test_blobs(data_dir, task)
-    image, digests = official_image(task, data_dir, candidate_image=candidate_image)
+    from .portable_sdk import LinuxJob
+    linux = isinstance(egress, LinuxJob)
+    if linux:
+        image, digests = egress.image, [egress.ref]
+    else:
+        image, digests = official_image(task, data_dir, candidate_image=candidate_image)
     if sdk_tag:
         tag = sdk_tag.rsplit(':', 1)[1]
         if sdk_tag != 'verification-sdk:' + tag or json.loads(docker('image', 'inspect', sdk_tag))[0]['Id'] != image:
@@ -130,18 +163,30 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
         raise ValueError('Select one official network configuration.')
     network_name = egress.network if egress else fixture['network'] if fixture else network
     resolver = fixture.get('resolver_file') if fixture else None
-    package_index, index_checks = select_index(egress, image, owner) if egress else (None, {})
-    warm_go_cache = bool(egress and task in egress.go_cache_tasks)
+    if linux:
+        package = next(row for row in (ROOT / 'requirements-eval.lock.txt').read_text().splitlines()
+                       if row.startswith('pytest-timeout=='))
+        package_index, index_checks = egress.index(INDEX_CHECK, package, PACKAGE_INDEXES)
+    else:
+        package_index, index_checks = select_index(egress, image, owner) if egress else (None, {})
+    warm_go_cache = bool(not binary and egress and task in egress.go_cache_tasks)
 
     class ConfiguredEvaluator(sdk.Evaluator):
         test_log = None
         fixed_resolver = False
 
         def _run_step(self, command, *, env, log_buf, step_name, accept_failure=False, timeout=20):
+            # Only replace the compile command in direct mode. ProgramBench 1.2.5
+            # still wipes the workspace, filters excluded hashes, stashes the
+            # program and verifies its digest on every test branch.
+            if binary and step_name == 'compile':
+                command, step_name = direct_command(binary), 'stage_direct_elf'
             if egress and step_name == 'run_tests':
                 # The frozen test index uses full parameter IDs from older pytest.
                 option = f'-o parametrize_long_str_id_strategy={PYTEST_LONG_ID_STRATEGY}'
                 command = f'export PYTEST_ADDOPTS="${{PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }}{option}"\n{command}'
+            if linux:
+                print('Linux guest:', step_name, flush=True)
             return super()._run_step(command, env=env, log_buf=log_buf, step_name=step_name,
                                      accept_failure=accept_failure, timeout=timeout)
 
@@ -164,19 +209,25 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
             # Some official branch scripts install pytest but inherit the task
             # image's older, automatically loaded libtmux plugin. Install the
             # compatible test tools before the SDK snapshots the build image.
-            self._run_step('PIP_CONSTRAINT=/run/ve-pip-constraints.txt '
+            locked = '/opt/ve-pip-constraints.txt' if linux else '/run/ve-pip-constraints.txt'
+            self._run_step(f'PIP_CONSTRAINT={locked} '
                            'python3 -m pip install -q pytest pytest-timeout libtmux',
                            env=env, log_buf=log_buf, step_name='prepare_online_test_dependencies', timeout=180)
 
         def _new_env(self, image, *, serial_pytest=False):
-            resolver_args = egress.resolver_mount() if egress and not self.fixed_resolver else []
-            with patch.object(sdk, 'DOCKER_RUN_ARGS', [*sdk.DOCKER_RUN_ARGS, *resolver_args]):
-                env = super()._new_env(image, serial_pytest=serial_pytest)
+            if linux:
+                if self.fixed_resolver:
+                    raise ValueError('This test requires the Docker fixed-address DNS fixture.')
+                env = egress.environment(image, serial_pytest)
+            else:
+                resolver_args = egress.resolver_mount() if egress and not self.fixed_resolver else []
+                with patch.object(sdk, 'DOCKER_RUN_ARGS', [*sdk.DOCKER_RUN_ARGS, *resolver_args]):
+                    env = super()._new_env(image, serial_pytest=serial_pytest)
             try:
                 if self.fixed_resolver:
                     attach_pingu_resolver(docker, env.container_id, egress.gateway)
                     self._run_step(f"printf 'nameserver {PINGU_RESOLVER}\\noptions timeout:5 attempts:2\\n' > /etc/resolv.conf\n"
-                                   'getent ahostsv4 pypi.org', env=env, log_buf=self.test_log,
+                                   f'getent ahostsv4 {urlsplit(package_index).hostname}', env=env, log_buf=self.test_log,
                                    step_name='fixed_resolver_probe', timeout=20)
                 if egress and self.test_log is not None:
                     self._run_step(PACKAGE_PROBE, env=env, log_buf=self.test_log, step_name='test_egress_probe',
@@ -185,6 +236,14 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
             except BaseException:
                 env.cleanup()
                 raise
+
+        def _copy_file_from_container(self, *, env, log_buf, container_path, step_name, timeout=60):
+            if linux:
+                import shlex
+                return self._run_step('cat -- ' + shlex.quote(container_path), env=env, log_buf=log_buf,
+                                      step_name=step_name, timeout=timeout)['output']
+            return super()._copy_file_from_container(env=env, log_buf=log_buf, container_path=container_path,
+                                                     step_name=step_name, timeout=timeout)
 
         def _run_test_branch(self, branch, image, log_buf, *, serial_pytest=False):
             args = list(sdk.DOCKER_RUN_ARGS)
@@ -206,7 +265,9 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        if not sdk_tag:
+        if linux:
+            stack.enter_context(patch.object(sdk, 'remove_image', egress.remove))
+        elif not sdk_tag:
             from .lifecycle import remove_ref
             alias = 'verification-sdk:' + tag
             docker('tag', image, alias)
@@ -216,7 +277,7 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
                 '--pids-limit', '512', '--cap-drop', 'SYS_PTRACE', '--label', evaluation_label(out)]
         if owner:
             args.extend(['--label', 'verification.owner=' + owner])
-        if egress:
+        if egress and not linux:
             constraints = Path(egress.resolver).with_name('pip-constraints.txt')
             args.extend(egress.args(mount_resolver=False))
             args.extend(['--security-opt', 'no-new-privileges',
@@ -247,11 +308,11 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
                          '-e', f'PYTHONPATH={plugins}'])
         with patch.object(sdk, 'DOCKER_RUN_ARGS', [*sdk.DOCKER_RUN_ARGS, *args]):
             active = get_active_branches(instance)
-            runner = ConfiguredEvaluator if resolver or egress else sdk.Evaluator
+            runner = ConfiguredEvaluator if resolver or egress or binary else sdk.Evaluator
             result = runner(tests_branches=active,
                 tests_by_branch={b: instance['branches'][b]['tests'] for b in active},
                 ignored_tests=get_ignored_tests(instance), ignored_branches=get_ignored_branches(instance),
-                image_name='verification-sdk', image_tag=tag, solution_branch='submission',
+                image_name='verification-sdk', image_tag=tag, solution_branch='direct-elf' if binary else 'submission',
                 submission_archive=Path(submission).resolve(), blob_dir=blobs,
                 remove_hashes=instance.get('eval_clean_hashes', []), instance_id=task,
                 docker_cpus=cpus, branch_workers=1, branch_retries=1).run()
@@ -262,17 +323,21 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
         if row.get('step') == 'results_read' and row.get('returncode') == 0 and row.get('branch') in entry['branches']:
             (junit / (row['branch'] + '.xml.gz')).write_bytes(gzip.compress(row['output'].encode(), mtime=0))
     summary = record_score(result, instance, expected)
+    verified = sum(row.get('step') == 'verify_executable_hash' and row.get('returncode') == 0
+                   and row.get('output', '').split()[:1] == [result.executable_hash] for row in result.log)
     provenance = {'task': task, 'programbench_version': LOCK['programbench_version'],
+                  'executable_checks': verified,
                   'test_revision': LOCK['test_revision'], 'test_metadata_sha256': digest(metadata_path(data_dir, task)),
                   'image_id': image, 'repo_digests': digests,
                   'source': reference or {}, 'built_executable_sha256': result.executable_hash,
                   'staged_submission_sha256': digest(submission), 'active_branches': active,
-                  'network': network_name, 'offline_wheels': bool(volume), 'model_calls': 0}
+                  'network': network_name, 'offline_wheels': bool(volume),
+                  'model_calls': int(bool((reference or {}).get('selection')))}
     if fixture:
         provenance['network_fixture'] = {key: value for key, value in fixture.items() if key != 'resolver_file'}
     if egress:
         provenance['pytest_parametrize_long_str_id_strategy'] = PYTEST_LONG_ID_STRATEGY
-        provenance['network_egress'] = {'type': 'http-connect-and-doh', 'gateway': egress.gateway,
+        provenance['network_egress'] = {'type': 'linux-guest-http' if linux else 'http-connect-and-doh', 'gateway': egress.gateway,
             'pytest_workers': egress.pytest_workers, 'pypi_index': package_index,
             'wheel_download_seconds': index_checks,
             'probes': [{'step': row['step'], 'exit_code': row['returncode'], 'output': row['output'][:1600]}
@@ -284,13 +349,17 @@ def evaluate(task, submission, data_dir, out, *, network='none', cpus=2, referen
         provenance['go_cache'] = {'build': GO_BUILD_CACHE, 'modules': GO_MODULE_CACHE,
                                   'exit_code': preparation.get('returncode'),
                                   'toolchain_output': preparation.get('output', '').strip()[:500]}
+    if summary['error_code'] == 'compile_failed' and result.error_details:
+        summary['compiler'] = str(result.error_details)[-1200:]
     summary.update(provenance)
+    check_identity(summary)
     headline = (f"{summary['passed']}/{summary['total']} 通过" if summary['status'] == 'scored'
                 else f"评测不完整，已记录 {summary['observed']}/{summary['total']} 项")
-    lines = ['# ProgramBench 官方评测', '', headline, '',
+    title = 'ProgramBench 官方用例直接评测（ELF，未验证源码构建）' if binary else 'ProgramBench 官方评测'
+    lines = ['# ' + title, '', headline, '',
              f'- 任务 `{task}`', f'- 被测提交 `{provenance["source"].get("commit", "local archive")}`',
              f'- 官方版 `{LOCK["programbench_version"]}`，测试快照 `{LOCK["test_revision"]}`',
-             f'- 镜像 `{image}`，网络 `{network_name}`，模型调用 0 次',
+             f'- 镜像 `{image}`，网络 `{network_name}`，交付入口识别调用模型 {provenance["model_calls"]} 次',
              f'- 原始记录 {summary["raw_records"]} 项，有效分支 {len(active)} 个',
              f'- 缺失 {len(summary["missing"])}，额外 {len(summary["extra"])}，重复 {len(summary["duplicates"])}',
              '', '完整断言与失败证据见 `summary.json`、`evaluation.json.gz` 和 `junit/`。', '']

@@ -1,0 +1,90 @@
+{
+  "abishekvashok__cmatrix.5c082c6": {
+    "commit": "5c082c64a1296859a11bee60c8c086655953a416",
+    "sha256": "8889b306ad3bfc3d3a26f2a09f2f16a8e2ac036fa6b1718c7abc9c6cf35e8d79"
+  },
+  "anordal__shellharden.6a6ffd4": {
+    "commit": "6a6ffd42f6a9d8b558d479346d09233ae5e7a2ae",
+    "sha256": "1806bd280e601423b85bbbdc5230e09264ed66ec0bd2807f5ea287217b680a48"
+  },
+  "arthursonzogni__json-tui.17a22b6": {
+    "commit": "17a22b6720878df9ab16834fb254308da4ae04af",
+    "sha256": "d17668aa03a452d54ff3f0234f3c4cec8df6d5e8c480c424c9baaa14a38266c0"
+  },
+  "astaxie__bat.17d1080": {
+    "commit": "17d108071a533d01ce6a8450c0e5b41a2f8405bb",
+    "sha256": "3b02cd8c86276aa152d47242cd7e132c988107efde9a49b74d3c5f2a2ba79af0"
+  },
+  "clog-tool__clog-cli.7066cba": {
+    "commit": "7066cba2bcbaea0f62ea22c320d48dac20f36a38",
+    "sha256": "6d78d03bc1f3f40ba105818a9522f0b4d0080128cd5992e8adb13ee3824069f9"
+  },
+  "cmatsuoka__figlet.202a0a8": {
+    "commit": "202a0a8110650a943f1125f536b3bb455cf72ee1",
+    "sha256": "377c1a8c605b6c57b8036c0e62ee535a7e9dda87d409f6e0d0f5180a1ba62787"
+  },
+  "cslarsen__jp2a.61d205f": {
+    "commit": "61d205f6959d88e0cc8d8879fe7d66eb0932ecca",
+    "sha256": "8e130e0ca08411a1ad66326cc0e9a77cf9316faed021e181ecc82cc1455a18d3"
+  },
+  "drew-alleman__datasurgeon.d257cee": {
+    "commit": "d257ceee6ab40a924fe55b1f2b6a5c18688fe43c",
+    "sha256": "3cbb2bce7e9554de4df93a434ab49297a01a8235fd47a454fbbba147ffc4bbe7"
+  },
+  "eliukblau__pixterm.1a93fd5": {
+    "commit": "1a93fd59271c8b11e2b4971e2fdebe3634fe46b9",
+    "sha256": "0ef7164527b4ed883a39f3e8aad6f2814ca2cfd465b212016bbff55306897a34"
+  },
+  "eradman__entr.8e2e8b4": {
+    "commit": "8e2e8b413a491ae74807220ac1a21ad1f5566d61",
+    "sha256": "55418715e94f0f512bc046179988bdcd5ae0e5725e263fcdadc8b3978229b08d"
+  },
+  "kisielk__errcheck.dacab89": {
+    "commit": "dacab891ef4a1c38ecf6c4d94fd66746bb1247d5",
+    "sha256": "281e1f985eae9cee5750c11f43ba523204e728a73880776aec5d915ab2d44dff"
+  },
+  "mgdm__htmlq.6e31bc8": {
+    "commit": "6e31bc814332b2521f0316d0ed9bf0a1c521b6e6",
+    "sha256": "d65fec768e0e74bcaf4154e0be74532b5c7651b1fa56a146e6981fe6a762a4fa"
+  },
+  "mibk__dupl.1bf052b": {
+    "commit": "1bf052b6e6431cb666549323351baf3b2aa741e4",
+    "sha256": "d152a2b64591aa42eb99994eea34f5851cb2f6b956586bd4c4e94e85dd02cca1"
+  },
+  "miserlou__loop.209927c": {
+    "commit": "209927c4bd02cc801c336353d8fcea32dfad1fd6",
+    "sha256": "f0f5adb473f0bea8e9aae923382ecc0c47e9e8032c245ad3d8967423d5a06f4a"
+  },
+  "multiprocessio__dsq.c3ae0ba": {
+    "commit": "c3ae0bafb0c3283e3c98cb250ada5a19e79ad58e",
+    "sha256": "f9fc069415d9ef12d6c54a6a6f1e5ba346b71a2738e4c38d15b25085ed3496b0"
+  },
+  "nachoparker__dutree.44e877d": {
+    "commit": "44e877d148f29ae68e44b5553018f2096087d90b",
+    "sha256": "d0315fbecc4682ff2892b46cae77e4381b2b5416f58b409e54d35f189bee5ccc"
+  },
+  "rbakbashev__elfcat.52f8cc7": {
+    "commit": "52f8cc7045887840271cbdd848da69efe7482ea6",
+    "sha256": "9cec28677c183cf7999f469d6ccba9af5eeff2d7476409ba63a0ded2912a0eb1"
+  },
+  "rs__curlie.5dfcbb1": {
+    "commit": "5dfcbb17ea673b66a3faab66d2ff5f24145f45a8",
+    "sha256": "d0eb1e2739d4e15930325715ef9b833b9e880e5f7f70e054e84f70eb5864af3b"
+  },
+  "rs__jplot.2a54bcc": {
+    "commit": "2a54bccf26d9cb644ec987994123cf20683fa75b",
+    "sha256": "fc637e53e578f63cc7756b273a42779c49adaaaaebc486cad381bd9e4e385c84"
+  },
+  "sclevine__yj.8016400": {
+    "commit": "80164002c0d7f88aa58fa5bec8a8cf4f1bb4e93b",
+    "sha256": "e29bb99b673aef7e35656ed38805d0672788912e1e69de9abee0a5a517aa3a1a"
+  },
+  "sheepla__pingu.926d475": {
+    "commit": "926d475bda0fb27987e314cd9451c3e60976e643",
+    "sha256": "78d908b92b0d80b5494e32c75df296f44db2a4755cd8f46aa83221a0ee8c819f"
+  },
+  "sirwart__ripsecrets.34c9e03": {
+    "commit": "34c9e03cfa9a0b2c4576dcce6bd624e743c1c355",
+    "sha256": "a7f7839fdc01f658a37a30587a078cc8239855bbb42f8647fddb929c0977d24c"
+  }
+}
