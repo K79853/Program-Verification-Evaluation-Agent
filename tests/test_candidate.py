@@ -56,7 +56,7 @@ class CandidateTests(TestCase):
         self.repo.name = 'team/test'
         self.repo.is_directory.return_value = False
         self.repo.api.side_effect = self.api
-        self.repo.source_archive.side_effect = lambda ref: self.base if ref == BASE else tar_bytes(self.files)
+        self.repo.source_archive.side_effect = lambda ref, **kw: self.base if ref == BASE else tar_bytes(self.files)
         self.repo.file.side_effect = lambda p, ref, **kw: SCRIPT if (p, ref) == ('loop', HEAD) else None
         index = {TASK: dict(commit=candidate.TREES[TASK]['commit'], sha256=candidate.fingerprint(self.base))}
         matcher = patch.dict(candidate.TREES, index, clear=True)
@@ -200,7 +200,7 @@ class CandidateTests(TestCase):
 
     def binary(self, data):
         self.repo.file.side_effect = lambda path, ref, **kw: data if (path, ref) == ('loop', HEAD) else None
-        self.repo.source_archive.side_effect = lambda ref: self.base if ref == BASE else archive_elf(data)
+        self.repo.source_archive.side_effect = lambda ref, **kw: self.base if ref == BASE else archive_elf(data)
 
     def test_elf_direct_is_separate_from_source_build(self):
         for kind in (2, 3):

@@ -9,6 +9,12 @@ MAX_COMPRESSED = 32 * 1024 * 1024
 MAX_SOURCE = 160 * 1024 * 1024
 MAX_FILES = 16_000
 
+# A task checkout can include the upstream tree as well as the solution.
+# These outer limits never apply to the submitted program itself.
+MAX_CHECKOUT_COMPRESSED = 192 * 1024 * 1024
+MAX_CHECKOUT_SOURCE = 512 * 1024 * 1024
+MAX_CHECKOUT_FILES = 50_000
+
 
 def safe_path(name):
     if not isinstance(name, str):
@@ -22,11 +28,14 @@ def safe_path(name):
 
 def normalize(data, output, repository_archive=False, *, require_build_script=True, source_dir=None,
               compile_script=None, include_only=None):
-    if not data or len(data) > MAX_COMPRESSED:
+    split = repository_archive and bool(source_dir)
+    if not data or len(data) > (MAX_CHECKOUT_COMPRESSED if split else MAX_COMPRESSED):
+        if split:
+            raise ValueError('Invalid repository archive size.')
         raise ValueError('Source archive is empty or exceeds 32 MiB compressed.')
     files = set()
     root = None
-    total_size = 0
+    total_size = selected_size = selected_entries = 0
     subtree = safe_path(source_dir) if source_dir else None
     output = Path(output)
     tmp = output.with_suffix('.tmp')
@@ -38,10 +47,12 @@ def normalize(data, output, repository_archive=False, *, require_build_script=Tr
             tarfile.open(fileobj=compressed, mode='w|') as clean,
         ):
             for index, entry in enumerate(incoming):
-                if index >= MAX_FILES:
+                if index >= (MAX_CHECKOUT_FILES if split else MAX_FILES):
                     raise ValueError('Too many archive entries.')
                 total_size += entry.size
-                if entry.size < 0 or total_size > MAX_SOURCE:
+                if entry.size < 0 or total_size > (MAX_CHECKOUT_SOURCE if split else MAX_SOURCE):
+                    if split:
+                        raise ValueError('Expanded repository archive exceeds its limit.')
                     raise ValueError('Expanded archive exceeds 160 MiB.')
                 if entry.name in ('.', './') and entry.isdir():
                     continue
@@ -55,6 +66,10 @@ def normalize(data, output, repository_archive=False, *, require_build_script=Tr
                     if not path.is_relative_to(subtree):
                         continue
                     path = path.relative_to(subtree)
+                    selected_entries += 1
+                    selected_size += entry.size
+                    if selected_entries > MAX_FILES or selected_size > MAX_SOURCE:
+                        raise ValueError('Candidate directory exceeds the source archive limits.')
                 if not path.parts or entry.isdir():
                     continue
                 if include_only is not None and path.as_posix() not in include_only:
@@ -85,6 +100,8 @@ def normalize(data, output, repository_archive=False, *, require_build_script=Tr
             raise ValueError('Archive needs a root compile.sh and source files.')
         if not files:
             raise ValueError('Archive contains no source files.')
+        if tmp.stat().st_size > MAX_COMPRESSED:
+            raise ValueError('Submission exceeds 32 MiB compressed.')
         tmp.replace(output)
     except (tarfile.TarError, EOFError, gzip.BadGzipFile):
         raise ValueError('Source must be a readable gzip-compressed tar archive.') from None
