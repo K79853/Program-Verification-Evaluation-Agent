@@ -7,7 +7,7 @@ import urllib.request
 from uuid import uuid4
 
 from .catalog import digest
-from .source import MAX_COMPRESSED, normalize, safe_path
+from .source import MAX_CHECKOUT_COMPRESSED, MAX_COMPRESSED, normalize, safe_path
 from .suites import NoRedirect
 
 SHA = re.compile('[0-9a-f]{40}')
@@ -105,13 +105,14 @@ class Repository:
         encoded = urllib.parse.quote(safe_path(path).as_posix(), safe='/')
         return isinstance(self.api('/contents/' + encoded + '?ref=' + ref, optional=True), list)
 
-    def source_archive(self, ref):
+    def source_archive(self, ref, *, with_reference=False):
         if not SHA.fullmatch(ref):
             raise ValueError('Use a complete lowercase commit SHA.')
         commit = self.api('/git/commits/' + ref)
         if commit.get('sha') != ref:
             raise ValueError('DevStar did not resolve the exact source commit.')
-        return self.request('/archive/' + ref + '.tar.gz', limit=MAX_COMPRESSED)
+        limit = MAX_CHECKOUT_COMPRESSED if with_reference else MAX_COMPRESSED
+        return self.request('/archive/' + ref + '.tar.gz', limit=limit)
 
     def prepare_source(self, ref, destination, *, source_dir=None):
         meta = normalize(self.source_archive(ref), destination, repository_archive=True,

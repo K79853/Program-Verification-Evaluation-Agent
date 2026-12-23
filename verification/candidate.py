@@ -8,7 +8,7 @@ import tarfile
 
 from . import delivery, elf
 from .catalog import ROOT, lookup
-from .source import MAX_COMPRESSED, MAX_FILES, MAX_SOURCE, safe_path
+from .source import MAX_CHECKOUT_COMPRESSED, MAX_CHECKOUT_FILES, MAX_CHECKOUT_SOURCE, safe_path
 
 TREES = json.loads((ROOT / 'manifests/source-trees.json').read_text())
 COMPAT = re.compile(r'行为兼容|兼容.{0,8}原程序|仿照|复刻|重新实现|重现.{0,10}行为|'
@@ -19,7 +19,7 @@ ENTRY = re.compile(r'(?:bin/|scripts/)?([A-Za-z0-9_+.-]+)')
 
 def fingerprint(data, *, original_hashes=None):
     """Hash the relative names, regular file contents and symlink targets, ignoring import time and archive prefix."""
-    if not data or len(data) > MAX_COMPRESSED:
+    if not data or len(data) > MAX_CHECKOUT_COMPRESSED:
         raise ValueError('参考归档大小不符合要求。')
     files = {}
     root = None
@@ -27,7 +27,7 @@ def fingerprint(data, *, original_hashes=None):
     with tarfile.open(fileobj=io.BytesIO(data), mode='r|gz') as archive:
         for index, row in enumerate(archive):
             size += row.size
-            if index >= MAX_FILES or row.size < 0 or size > MAX_SOURCE:
+            if index >= MAX_CHECKOUT_FILES or row.size < 0 or size > MAX_CHECKOUT_SOURCE:
                 raise ValueError('参考源码超出容量限制。')
             path = safe_path(row.name)
             root = root or path.parts[0]
@@ -42,7 +42,7 @@ def fingerprint(data, *, original_hashes=None):
                 # Compare link text only. Never follow a link in an untrusted archive.
                 files[key] = 'link:' + row.linkname
             else:
-                files[key] = hashlib.sha256(archive.extractfile(row).read()).hexdigest()
+                files[key] = hashlib.file_digest(archive.extractfile(row), 'sha256').hexdigest()
     if not files:
         raise ValueError('参考源码为空。')
     if original_hashes is not None:
@@ -53,7 +53,7 @@ def fingerprint(data, *, original_hashes=None):
 def identify(repo, base, *, original_hashes=None):
     matches = [task for task, record in TREES.items() if record['commit'] == base]
     if not matches:
-        tree = fingerprint(repo.source_archive(base), original_hashes=original_hashes)
+        tree = fingerprint(repo.source_archive(base, with_reference=True), original_hashes=original_hashes)
         matches = [task for task, record in TREES.items() if record['sha256'] == tree]
     if len(matches) > 1:
         raise ValueError('参考源码匹配多个 ProgramBench 版本，请明确任务 ID。')
@@ -133,7 +133,7 @@ def select_entry(repo, plan, info, request, task, changes, llm, originals):
             mode = 'script'
     if not mode:
         if not originals and llm:
-            fingerprint(repo.source_archive(plan['pr_base']), original_hashes=originals)
+            fingerprint(repo.source_archive(plan['pr_base'], with_reference=True), original_hashes=originals)
         entry, data = delivery.choose(repo, plan, info, request, task, changes, llm, originals)
         mode = plan['selection']['mode']
     if mode == 'elf':

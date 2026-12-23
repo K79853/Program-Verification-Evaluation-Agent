@@ -59,7 +59,7 @@ ProgramBench 在 PR 显示通过数、提交和快照。能核验同一 PR 上�
 在同仓 PR 评论 **@evaluate-agent 对这个代码提交进行下测试** 即可发起识别。无需指定编码 Agent。普通功能修改保留项目验收流程。
 
 - 优先采用任务清单、显式任务 ID 和已有交付元数据。没有预设任务时，结合 PR 和唯一关联工单识别行为兼容或重新实现的目标。按 PR 基线的完整上游提交或源码指纹核对已收录的 ProgramBench 版本。仅仓库名或分支名相似不足以确定版本。
-- 对重新导入的仓库，`manifests/source-trees.json` 记录 22 个官方上游版本的指纹。用 `verification.candidate.fingerprint` 计算对应固定提交的上游源码归档，忽略归档外层目录、时间和文件顺序，保留相对路径、内容及链接目标。没有匹配的普通仓库仍运行项目验收。明确请求官方评分却无法确认版本时，请提供任务 ID。
+- `manifests/source-trees.json` 覆盖 ProgramBench 1.2.5 的全部 200 个任务。按指定上游提交建仓，或完整保留该版本的源码重新提交，均可自动识别，无需在任务仓库添加配置或在评论中填写任务编号。指纹忽略归档外层目录、时间和文件顺序，保留相对路径、内容及链接目标。没有匹配的普通仓库仍运行项目验收。明确请求官方评分却无法确认版本时，请提供任务 ID。
 - 对单文件交付，排除测试和文档后要求 PR 只变更一个同名程序，位置可为根目录、`bin/` 或 `scripts/`。带 Python 3、sh、bash 或 Node 解释器声明的脚本会和许可文件一起打包，由自动生成的 `compile.sh` 交付。解释器须在官方镜像中可用。
 - 对单独交付的 Linux x86-64 ELF 可执行文件，在 PR 评论 `@evaluate-agent 帮我评测` 即可直接运行官方用例。文件须有执行权限，大小不超过 32 MiB，运行依赖须在任务镜像内可用。Evaluate 只把核验过的程序放进隔离环境，沿用固定快照、官方排除规则和分支测试，逐次核对程序摘要。评论和附件会注明 **ELF 直接评测，未验证源码构建**。这项结果只说明程序行为，不能作为可重建的 ProgramBench 源码提交。`/pack` 仍要求源码。
 - 明确的候选源码目录或变更的根目录 `compile.sh` 优先。源码包仍拒绝预编译 ELF。两种交付方式分别记录成绩，切换方式时不自动计算修复数量。
@@ -181,3 +181,9 @@ python3 -m unittest discover -s tests -v
 基础镜像拉取遵循平台的容器引擎配置。默认 Debian、PyPI 公共依赖优先使用国内镜像，失败再回源。保留 Debian 签名和 TLS 验证。联网评测先在同一任务镜像和隔离网络中并行探测清华、腾讯云，按锁定摘要实际下载 pytest-timeout wheel 并选用较快的可用镜像，两者均失败才探测 PyPI。每个来源最多等待 35 秒。探针不挂载提交及测试数据，结束后立即删除。记录实际下载耗时和各测试容器的探测结果。
 
 当官方数据服务不可用时，仅为 `manifests/test-metadata.json` 记录过完整官方元数据 SHA-256 的任务启用 HF-Mirror。这些摘要来自相同 SDK、测试仓库及固定提交的已完成官方评测。先检查完整元数据摘要，再按清单校验各分支包。无法核实则中止，不计分。清单外任务沿用官方 SDK 路径。隔离网络在首次查询或故障切换时并行查询默认 DNS 服务 Google、Cloudflare 和 AliDNS，之后优先复用有效应答方，显式指定 PB_DOH_ENDPOINT 或 PB_DOH_JSON_ENDPOINT 时对应查询仍只用指定地址。
+
+### 维护参考源码索引
+
+索引随 Agent 发布，评测时无需访问 GitHub 查找参考代码。更新 ProgramBench 版本时，按 SDK 任务目录的 `repository` 和 `commit` 获取原始 GitHub 源码归档（`https://codeload.github.com/<repository>/tar.gz/<commit>`），按 `<instance_id>.tgz` 保存到同一目录。在仓库根目录运行 `python -m verification.index_sources <目录>`。生成器会检查每份归档的 Git 提交和指纹唯一性。运行 `python -m unittest discover -s tests` 核对目录覆盖率。
+
+参考源码与候选源码可以同仓。对包含大型参考项目的仓库，建议将交付物放在单独的 `solution/` 中。外层归档最多允许 192 MiB 压缩数据、512 MiB 展开数据和 50,000 个条目。候选目录仍受 32 MiB 压缩数据、160 MiB 展开数据和 16,000 个条目的限制。

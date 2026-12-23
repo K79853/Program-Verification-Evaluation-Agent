@@ -148,7 +148,13 @@ def _stage_repository(repository, plan, out, *, reuse_archive):
                     raise ValueError('已有提交包的任务 ID 或 SHA-256 与交付清单不一致。')
             return {'repository': repository.name, 'commit': ref, **meta, 'source_kind': 'submission',
                     'submission_sha256': digest(out / SUBMISSION)}
-    meta = stage_source(repository.source_archive(ref), out, source_dir=plan.get('source_dir'))
+    # Only allow the larger outer archive when a verified upstream tree is
+    # excluded by selecting a separate candidate directory.
+    if plan.get('upstream_commit') and plan.get('source_dir'):
+        data = repository.source_archive(ref, with_reference=True)
+    else:
+        data = repository.source_archive(ref)
+    meta = stage_source(data, out, source_dir=plan.get('source_dir'))
     return {'repository': repository.name, 'commit': ref, **meta}
 
 
