@@ -1,7 +1,7 @@
 """Run an isolated job network using only the execution node's Docker daemon."""
 from contextlib import contextmanager
 from dataclasses import dataclass
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
 import json
 import os
 from pathlib import Path
@@ -10,6 +10,8 @@ import socket
 import subprocess
 from urllib.parse import urlsplit
 import uuid
+
+from .executor import bridge_options, check_engine
 
 
 @dataclass(frozen=True)
@@ -75,11 +77,17 @@ def online_enabled():
 
 
 def sidecar_image(docker):
-    try:
-        return docker('container', 'inspect', '--format', '{{.Image}}', socket.gethostname()).decode().strip()
-    except (ValueError, subprocess.CalledProcessError):
-        # Standalone CLI calls can run directly on the Docker host.
-        return 'python:3.12-slim'
+    # Do not resolve arbitrary Pod names to unrelated containers in a shared daemon.
+    hostname = socket.gethostname()
+    if re.fullmatch(r'[0-9a-f]{12,64}', hostname):
+        try:
+            identity, image = docker('container', 'inspect', '--format', '{{.Id}} {{.Image}}',
+                                     hostname).decode().split()
+            if identity.startswith(hostname):
+                return image
+        except (ValueError, subprocess.CalledProcessError):
+            pass
+    return 'python:3.12-slim'
 
 
 def cleanup(docker, *args):
@@ -103,6 +111,7 @@ def job_egress(docker, *, constraints=None, go_cache_tasks=(), owner=None):
         parsed = urlsplit(proxy)
         if parsed.scheme != 'http' or not parsed.hostname or not parsed.port or parsed.username:
             raise ValueError('The runner upstream proxy must be an unauthenticated HTTP URL.')
+    version = check_engine()
     image = sidecar_image(docker)
     network = 've-egress-' + uuid.uuid4().hex[:14]
     gateway = network + '-gateway'
@@ -110,11 +119,23 @@ def job_egress(docker, *, constraints=None, go_cache_tasks=(), owner=None):
     volume = network + '-config'
     labels = ['--label', 'verification.owner=' + owner] if owner else []
     try:
-        docker('network', 'create', *labels, '--internal', '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated', network)
-        docker('network', 'create', *labels, uplink)
+        docker('network', 'create', *labels, *bridge_options(version, internal=True), network)
+        docker('network', 'create', *labels, *bridge_options(version, internal=False), uplink)
         [isolated] = json.loads(docker('network', 'inspect', network))
         subnet = ip_network(isolated['IPAM']['Config'][0]['Subnet'])
-        address = str(subnet.network_address + 2)
+        env = ['-e', f'PB_EGRESS_NETWORK={subnet}', '-e', f'PB_UPSTREAM_PROXY={proxy}']
+        for name in ('PB_DOH_ENDPOINT', 'PB_DOH_JSON_ENDPOINT'):
+            if value := os.getenv(name):
+                env.extend(['-e', f'{name}={value}'])
+        server = Path(__file__).with_name('job_gateway.py').read_text()
+        docker('run', '--rm', *labels, '-d', '--name', gateway, '--network', uplink,
+               '--network', network, '--read-only', '--user', '65534:65534',
+               '--cap-drop', 'ALL', '--cap-add', 'NET_BIND_SERVICE', '--security-opt', 'no-new-privileges',
+               '--memory', '192m', '--pids-limit', '96', *env, '--entrypoint', 'python3', image, '-u', '-c', server)
+        [gateway_info] = json.loads(docker('container', 'inspect', gateway))
+        address = gateway_info['NetworkSettings']['Networks'][network]['IPAddress']
+        if ip_address(address) not in subnet:
+            raise ValueError('The gateway is not attached to the internal job network.')
         docker('volume', 'create', *labels, volume)
         files = {'resolv.conf': f'nameserver {address}\noptions timeout:5 attempts:2\n'}
         if constraints is not None:
@@ -127,15 +148,6 @@ def job_egress(docker, *, constraints=None, go_cache_tasks=(), owner=None):
                '--entrypoint', 'python3', image, '-c', write_files, input=json.dumps(files).encode())
         [storage] = json.loads(docker('volume', 'inspect', volume))
         resolver = str(Path(storage['Mountpoint']) / 'resolv.conf')
-        env = ['-e', f'PB_EGRESS_BIND={address}', '-e', f'PB_UPSTREAM_PROXY={proxy}']
-        for name in ('PB_DOH_ENDPOINT', 'PB_DOH_JSON_ENDPOINT'):
-            if value := os.getenv(name):
-                env.extend(['-e', f'{name}={value}'])
-        server = Path(__file__).with_name('job_gateway.py').read_text()
-        docker('run', '--rm', *labels, '-d', '--name', gateway, '--network', uplink,
-               '--network', f'name={network},ip={address}', '--read-only', '--user', '65534:65534',
-               '--cap-drop', 'ALL', '--cap-add', 'NET_BIND_SERVICE', '--security-opt', 'no-new-privileges',
-               '--memory', '192m', '--pids-limit', '96', *env, '--entrypoint', 'python3', image, '-u', '-c', server)
         probe = ('import socket,sys,time;\nfor _ in range(20):\n'
                  ' try:\n  with socket.create_connection((sys.argv[1],3128),0.5): break\n'
                  ' except OSError: time.sleep(0.25)\nelse: raise SystemExit("Egress gateway did not start")')

@@ -1,4 +1,5 @@
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
@@ -74,6 +75,39 @@ class CatalogTests(unittest.TestCase):
         self.hub.HfApi.assert_not_called()
         self.hub.hf_hub_download.assert_not_called()
 
+    def test_pinned_seed_survives_job_cleanup_and_only_corruption_is_fetched(self):
+        original = self.write_archive()
+        catalog.prepare_blobs(self.data, TASK)
+        pin = catalog.digest(catalog.metadata_path(self.data, TASK))
+        job = self.data / 'job'
+        with patch.object(catalog, 'metadata_pin', return_value=pin), \
+                patch.object(catalog, 'urlopen', return_value=BytesIO(PAYLOAD)) as get:
+            snapshot = catalog.prepare_blobs(job, TASK, seed=self.data)
+            get.assert_not_called()
+            copy = snapshot / 'tests' / original.name
+            self.assertFalse(original.samefile(copy))
+            copy.unlink()
+            self.assertEqual(original.read_bytes(), PAYLOAD)
+            original.write_bytes(b'x' * len(PAYLOAD))
+            catalog.prepare_blobs(job, TASK, seed=self.data)
+            get.assert_called_once()
+            self.assertEqual(copy.read_bytes(), PAYLOAD)
+            self.assertNotEqual(original.read_bytes(), PAYLOAD)
+
+    def test_damaged_seed_manifest_requires_trusted_manifest_before_archive_use(self):
+        self.write_archive()
+        record = catalog.task_metadata(self.data, TASK, prepare=True)
+        manifest = catalog.metadata_path(self.data, TASK)
+        pin = catalog.digest(manifest)
+        manifest.write_text('{}')
+        with patch.object(catalog, 'metadata_pin', return_value=pin), \
+                patch.object(catalog, 'pinned_metadata', return_value=record) as fetch, \
+                patch.object(catalog, 'urlopen') as get:
+            catalog.prepare_blobs(self.data / 'job', TASK, seed=self.data)
+            fetch.assert_called_once()
+            get.assert_not_called()
+            self.assertEqual(manifest.read_text(), '{}')
+
     def test_missing_snapshot_branch_cannot_be_admitted(self):
         self.api.get_paths_info.return_value = []
         with self.assertRaises(ValueError):
@@ -83,13 +117,15 @@ class CatalogTests(unittest.TestCase):
     def test_corrupt_download_is_not_published_and_retry_can_succeed(self):
         source = self.data / 'download.tar.gz'
         source.write_bytes(b'x' * len(PAYLOAD))
-        self.hub.hf_hub_download.return_value = str(source)
-        with self.assertRaisesRegex(ValueError, 'checksum'):
+        with patch.object(catalog, 'urlopen', side_effect=lambda *a, **kw: BytesIO(source.read_bytes())), \
+                self.assertRaisesRegex(ValueError, 'checksum'):
             catalog.prepare_blobs(self.data, TASK)
         target = self.data / 'blobs' / TASK / 'tests' / (BRANCH + '.tar.gz')
         self.assertFalse(target.exists())
         source.write_bytes(PAYLOAD)
-        catalog.prepare_blobs(self.data, TASK)
+        with patch.object(catalog, 'urlopen', return_value=BytesIO(source.read_bytes())) as get:
+            catalog.prepare_blobs(self.data, TASK)
+            self.assertTrue(get.call_args.args[0].full_url.startswith(catalog.MIRROR + '/'))
         self.assertEqual(target.read_bytes(), PAYLOAD)
         target.write_bytes(b'x' * len(PAYLOAD))
         with self.assertRaisesRegex(ValueError, 'invalid official test bundle'):

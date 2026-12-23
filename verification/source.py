@@ -21,7 +21,7 @@ def safe_path(name):
 
 
 def normalize(data, output, repository_archive=False, *, require_build_script=True, source_dir=None,
-              compile_script=None):
+              compile_script=None, include_only=None):
     if not data or len(data) > MAX_COMPRESSED:
         raise ValueError('Source archive is empty or exceeds 32 MiB compressed.')
     files = set()
@@ -56,6 +56,8 @@ def normalize(data, output, repository_archive=False, *, require_build_script=Tr
                         continue
                     path = path.relative_to(subtree)
                 if not path.parts or entry.isdir():
+                    continue
+                if include_only is not None and path.as_posix() not in include_only:
                     continue
                 if (not entry.isfile() or '.git' in path.parts or path.as_posix() == 'executable'
                         or path.name in {'.env', 'id_rsa', 'id_ed25519'} or path.name.startswith('.env.')):

@@ -4,7 +4,7 @@ from contextlib import closing
 from functools import lru_cache
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 import json
 import os
 from select import select
@@ -105,12 +105,15 @@ class Proxy(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def connect(self, target, port):
+        return connect_public(target, port)
+
     def transfer(self, target, port, request=None):
         if not target or port not in (80, 443):
             self.send_error(403, 'Public HTTP(S) port required')
             return
         try:
-            remote = connect_public(target, port)
+            remote = self.connect(target, port)
         except PermissionError:
             self.send_error(403, 'Public Internet destination required')
             return
@@ -210,7 +213,11 @@ def https_endpoints(name, *defaults):
 
 
 if __name__ == '__main__':
-    bind = os.environ['PB_EGRESS_BIND']
+    # Only listen on the private interface. Docker chooses the address,
+    # including on engines that reject static IPs on automatic subnets.
+    subnet = ip_network(os.environ['PB_EGRESS_NETWORK'])
+    [bind] = [address for address in socket.gethostbyname_ex(socket.gethostname())[2]
+              if ip_address(address) in subnet]
     proxy = os.getenv('PB_UPSTREAM_PROXY')
     upstream = urlsplit(proxy) if proxy else None
     if upstream and (upstream.scheme != 'http' or not upstream.hostname or not upstream.port or upstream.username):

@@ -2,16 +2,19 @@
 from contextlib import contextmanager
 import fcntl
 import hashlib
+from http.client import HTTPException
 import os
 import json
 import shutil
 from pathlib import Path
 import re
 import urllib.request
+from urllib.parse import urljoin, urlsplit, unquote
 from tempfile import TemporaryDirectory
 
 from .catalog import ROOT, digest, lookup, prepare_blobs
 from .docker_io import docker, image_info, official_image, official_ref
+from .official import PACKAGE_INDEXES
 
 
 @contextmanager
@@ -33,6 +36,40 @@ def ensure_image(reference, *, cache_only=False):
         return image_info(reference)
 
 
+def mirror_wheel(index, name, checksum, destination):
+    # Never execute package metadata or setup hooks in the controller.
+    project = re.sub(r'[-_.]+', '-', name).lower()
+    page = f'{index}/{project}/'
+    with urllib.request.urlopen(page, timeout=10) as response:
+        listing = response.read().decode()
+    for href in re.findall(r'''href=["']([^"']+)["']''', listing, re.I):
+        url = urlsplit(urljoin(page, href))
+        if (url.scheme != 'https' or url.netloc != urlsplit(index).netloc
+                or url.fragment != 'sha256=' + checksum):
+            continue
+        filename = unquote(url.path.split('/')[-1])
+        if not re.fullmatch(r'[\w.+-]+\.(?:whl|tar\.gz|zip)', filename):
+            continue
+        with TemporaryDirectory(dir=destination) as folder:
+            temp = Path(folder) / filename
+            with urllib.request.urlopen(url._replace(fragment='').geturl(), timeout=30) as stream, temp.open('wb') as out:
+                shutil.copyfileobj(stream, out)
+            if digest(temp) == checksum:
+                temp.replace(destination / filename)
+                return True
+    return False
+
+
+def from_mirrors(name, checksum, destination):
+    for index in PACKAGE_INDEXES[:-1]:
+        try:
+            if mirror_wheel(index, name, checksum, destination):
+                return True
+        except (OSError, ValueError, HTTPException):
+            continue
+    return False
+
+
 def download_dependencies(lock, destination):
     destination.mkdir()
     for line in lock.read_text().splitlines():
@@ -42,6 +79,8 @@ def download_dependencies(lock, destination):
         if not match:
             raise ValueError('Unsupported evaluator dependency lock entry.')
         name, version, checksum = match.groups()
+        if from_mirrors(name, checksum, destination):
+            continue
         with urllib.request.urlopen(f'https://pypi.org/pypi/{name}/{version}/json', timeout=60) as response:
             releases = json.load(response)['urls']
         candidates = [item for item in releases if item['digests']['sha256'] == checksum]
@@ -53,6 +92,8 @@ def download_dependencies(lock, destination):
             raise ValueError('Unsupported dependency artifact filename.')
         with urllib.request.urlopen(artifact['url'], timeout=120) as response, (destination / filename).open('wb') as stream:
             shutil.copyfileobj(response, stream)
+        if digest(destination / filename) != checksum:
+            raise ValueError('Locked dependency checksum mismatch.')
 
 
 def prepare_wheels(data_dir, *, cache_only=False):
@@ -78,7 +119,7 @@ def prepare_wheels(data_dir, *, cache_only=False):
 
 
 def prepare_official(task, data_dir, notify=lambda phase: None, *, cache_only=False, prepare_test_wheels=True,
-                     candidate_image=None, managed=False):
+                     candidate_image=None, managed=False, seed=None):
     lookup(task)
     with resource_lock(data_dir, task):
         notify('preparing_task_image')
@@ -92,7 +133,7 @@ def prepare_official(task, data_dir, notify=lambda phase: None, *, cache_only=Fa
             official_image(task, data_dir, candidate_image=candidate_image)
         notify('preparing_test_resources')
         if managed:
-            prepare_blobs(data_dir, task, cache_only=cache_only, download_cache=Path(data_dir) / 'hub')
+            prepare_blobs(data_dir, task, cache_only=cache_only, seed=seed)
         else:
             prepare_blobs(data_dir, task, cache_only=cache_only)
     if prepare_test_wheels:
@@ -113,7 +154,7 @@ def native_image(recipe, *, files=()):
         elif 'Cargo.toml' in files:
             target = 'rust'
     dockerfile = ROOT / '.devstar' / 'Dockerfile.native'
-    identity = hashlib.sha256(dockerfile.read_bytes()).hexdigest()[:16]
+    identity = hashlib.sha256(dockerfile.read_bytes() + (dockerfile.parent / 'terminal-deps.sh').read_bytes()).hexdigest()[:16]
     reference = f'program-verification-native:{target}-{identity}'
     try:
         return image_info(reference)['Id']

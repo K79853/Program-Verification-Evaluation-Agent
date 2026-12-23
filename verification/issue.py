@@ -6,6 +6,7 @@ import shlex
 from urllib.parse import unquote
 
 from .catalog import has_task
+from . import candidate, intent, project
 from .devstar import RUNTIME_PROTOCOL, TASK_CONTRACT
 from .repository import SHA
 from .repository_generation import CONTINUATION_ROUNDS, MAX_ROUNDS, ROUND_LIMIT
@@ -99,7 +100,7 @@ def pull_request_number(body):
     return number
 
 
-def issue_command(body, *bot_names):
+def issue_command(body, *bot_names, llm=None):
     comment = body.get('comment') or {}
     comment_text = (comment.get('body') or '').strip()
     delivered = (body.get('command') or '').strip()
@@ -127,6 +128,8 @@ def issue_command(body, *bot_names):
         first = mention.sub('', comment_text.split('\n', 1)[0]).strip(' ,，')
     if SLASH.match(first):
         return command(first)
+    first = intent.normalize(first)
+    intent.guard(first)
     if CONTINUE.search(first):
         action, spec = command('/generate')
         return action, {**spec, 'continue': True}
@@ -136,7 +139,7 @@ def issue_command(body, *bot_names):
         return command('/generate')
     if EVALUATE.search(first):
         return command('/evaluate')
-    raise ValueError('可以回复 @evaluate-agent 帮我评测，或 @evaluate-agent 生成测试用例。')
+    return command('/' + intent.infer(first, llm))
 
 
 def linked_revisions(repository, text):
@@ -287,6 +290,8 @@ def resolve_pull_source(repository, number, body, requested_commit, requested_ta
         task, task_ref, directory = delivery['task_id'], delivery['task_ref'], delivery['source_dir']
     result = {'task': task, 'task_commit': task_ref if task else None, 'commit': ref, 'pull_request': number,
               'source_dir': source_directory(directory, lambda: repository.is_directory('solution', ref))}
+    if find_delivery and not manifest and not delivery:
+        result['pr_base'] = task_ref
     if delivery and 'task_image' in delivery:
         result['task_image'] = delivery['task_image']
     return result
@@ -305,10 +310,16 @@ def latest_suite(issue_dir, event_id, requested=None):
     return None
 
 
-def resolve_plan(action, args, repository, issue, body, out, event_id):
+def resolve_plan(action, args, repository, issue, body, out, event_id, *, recover=None, llm=None):
+    def find_previous(requested=None):
+        previous = latest_suite(out.parent, event_id, requested)
+        if previous is None and recover:
+            return recover(requested)
+        return previous
+
     prior = None
     if action == 'replay' or (action == 'generate' and args.get('continue')):
-        prior = latest_suite(out.parent, event_id, args.get('suite'))
+        prior = find_previous(args.get('suite'))
         if prior is None:
             raise ValueError('当前 Issue 还没有可用于复测或续跑的有效套件，请先生成测试用例。')
     if action == 'generate' and prior:
@@ -316,13 +327,38 @@ def resolve_plan(action, args, repository, issue, body, out, event_id):
         return {**plan, 'action': 'generate', 'prior': prior.name, 'rounds': args.get('rounds') or CONTINUATION_ROUNDS}
     source = resolve_source(repository, issue, body, requested_commit=args.get('commit'),
                             requested_task=args.get('task'), find_delivery=action in ('pack', 'evaluate', 'replay'))
+    if action in ('pack', 'evaluate') and source.get('pr_base'):
+        request = task_instruction(body) or (body.get('comment') or {}).get('body', '')
+        info = project.context(repository, source)
+        candidate.select(repository, source, info, request, llm=llm)
+        if action == 'evaluate' and source.get('task') and intent.configured(llm):
+            # Keep the original request with the pinned plan, never in the SDK job.
+            goal = info.get('issue') or {}
+            # A PR describes the implementation. Never present its choices as user requirements.
+            requirement = '\n'.join([goal.get('title', ''), goal.get('body', '')]).strip()[:1800]
+            source['diagnosis_request'] = requirement
+            source['diagnosis_delivery'] = info.get('pr', '')[:1800 - len(requirement)]
+        if source.get('selection'):
+            # Model inference can outlast a push. Do not attach an old choice to a newer PR.
+            pr = repository.api(f'/pulls/{source["pull_request"]}')
+            if (pr.get('state') != 'open' or pr['head']['sha'] != source['commit']
+                    or pr['base']['sha'] != source['pr_base']):
+                raise ValueError('AI 识别期间 PR 提交已变化，请针对当前版本重新评测。')
+        if source.get('binary') and action == 'pack':
+            raise ValueError('单独的 ELF 只能直接评测。/pack 需要可重建的源码和构建入口。')
     if action == 'pack' and source['task'] is None:
         raise ValueError('请在任务清单配置 ProgramBench 任务，或用 /pack <任务ID> 指定任务。')
     if action == 'evaluate' and source['task'] is None:
-        prior = latest_suite(out.parent, event_id)
-        if prior is None:
-            raise ValueError('请在任务清单配置 ProgramBench 任务，或用 /evaluate <任务ID> 指定任务。通用仓库可先生成测试用例。')
-        action = 'replay'
+        prior = find_previous()
+        if prior is not None:
+            action = 'replay'
+        elif source.get('pull_request') and not re.search(
+                r'ProgramBench|官方(?:评测|测试|用例)', task_instruction(body) or
+                (body.get('comment') or {}).get('body', ''), re.I):
+            action = 'project'
+            source['source_dir'] = None
+        else:
+            raise ValueError('没有找到 ProgramBench 任务或已收录套件。请用 /evaluate <任务ID> 指定任务，或在普通项目的源码 PR 下请求评测。')
     if action == 'replay':
         baseline = json.loads((prior / 'plan.json').read_text())
         # Replay uses the reference specification's layout, even if other folders were added later.

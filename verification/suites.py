@@ -2,11 +2,14 @@
 import base64
 from collections import Counter
 import hashlib
+from http.client import HTTPException
 import json
 import re
+import ssl
 import urllib.error
 import urllib.request
 
+from .catalog import retry_after
 from .sandbox import probe_many
 from .source import safe_path
 
@@ -126,7 +129,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def model_json(llm, system, prompt, max_tokens=5500):
+class ModelError(ValueError):
+    """Only stable, locally defined codes may cross the model boundary."""
+
+    def __init__(self, stage, code):
+        self.stage, self.code = stage, code
+        super().__init__(f'Model {stage} failed ({code}).')
+
+
+def model_json(llm, system, prompt, max_tokens=5500, *, timeout=90, trace=None):
     if not all(llm.get(k) for k in ('api_key', 'base_url', 'model')):
         raise ValueError('Configure a model in this repository’s AI API settings before /generate.')
     payload = {'model': llm['model'], 'response_format': {'type': 'json_object'},
@@ -136,17 +147,63 @@ def model_json(llm, system, prompt, max_tokens=5500):
     body = json.dumps(payload).encode()
     request = urllib.request.Request(llm['base_url'].rstrip('/') + '/chat/completions', data=body,
         headers={'Authorization': 'Bearer ' + llm['api_key'], 'Content-Type': 'application/json'}, method='POST')
+    if trace is None:
+        trace = {}
+    limit = 512 * 1024
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=90) as response:
-            raw = json.loads(response.read(512 * 1024))
-        obj = json.loads(raw['choices'][0]['message']['content'])
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            if type(getattr(response, 'status', None)) is int:
+                trace['http_status'] = response.status
+            data = response.read(limit + 1)
     except urllib.error.HTTPError as error:
-        raise ValueError(f'Model request returned HTTP {error.code}.') from None
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, json.JSONDecodeError):
-        raise ValueError('Model did not return a usable JSON case list.') from None
+        trace['http_status'] = error.code
+        with error:
+            delay = retry_after(error.headers)
+            if delay is not None:
+                trace['retry_after_s'] = delay
+        raise ModelError('request', f'http_{error.code}') from None
+    except (OSError, HTTPException) as error:
+        reason = getattr(error, 'reason', error)
+        if isinstance(error, ssl.SSLCertVerificationError) or isinstance(reason, ssl.SSLCertVerificationError):
+            raise ModelError('request', 'certificate') from None
+        code = 'timeout' if isinstance(reason, TimeoutError) else 'connection'
+        raise ModelError('request', code) from None
+    if len(data) > limit:
+        raise ModelError('parse', 'response_too_large')
+    try:
+        raw = json.loads(data)
+        choice = raw['choices'][0]
+        if not isinstance(choice, dict):
+            raise TypeError
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise ModelError('parse', 'invalid_envelope') from None
+    counts = raw.get('usage')
+    usage = {k: counts[k] for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')
+             if isinstance(counts, dict) and type(counts.get(k)) is int and 0 <= counts[k] < 2**53}
+    if usage:
+        trace['usage'] = usage
+    finish = choice.get('finish_reason')
+    if finish in ('stop', 'length', 'content_filter', 'tool_calls', 'insufficient_system_resource'):
+        trace['finish_reason'] = finish
+    if finish == 'length':
+        raise ModelError('parse', 'truncated')
+    if finish == 'content_filter':
+        raise ModelError('parse', 'content_filter')
+    if finish == 'insufficient_system_resource':
+        raise ModelError('request', 'overloaded')
+    try:
+        content = choice['message']['content']
+        if not isinstance(content, str):
+            raise TypeError
+    except (KeyError, TypeError):
+        raise ModelError('parse', 'invalid_envelope') from None
+    try:
+        obj = json.loads(content)
+    except ValueError:
+        raise ModelError('parse', 'invalid_json') from None
     if not isinstance(obj, dict):
-        raise ValueError('Expected a model response object.')
-    return obj, {k: raw.get('usage', {}).get(k) for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')}
+        raise ModelError('parse', 'expected_object')
+    return obj, usage
 
 
 def trivial_outputs(case):

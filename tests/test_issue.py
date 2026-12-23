@@ -64,6 +64,40 @@ def native_pr_event(instruction):
 
 
 class IssueTests(unittest.TestCase):
+    def test_diagnosis_does_not_treat_delivery_description_as_a_requirement(self):
+        event = native_pr_event('/evaluate')
+        llm = dict(api_key='unused', base_url='https://example.invalid', model='stub')
+        info = dict(issue={'title': '兼容命令行程序', 'body': '沿用原有的资源查找规则。'},
+                    pr='交付实现会额外查找本地资源。')
+        source = dict(task=TASK, pr_base=HEAD, commit=SOLVED)
+        with (patch('verification.issue.resolve_source', return_value=source),
+              patch('verification.issue.project.context', return_value=info),
+              patch('verification.issue.candidate.select')):
+            plan = resolve_plan('evaluate', {}, repository(), 9, event['body'], Path('unused'), 40, llm=llm)
+        self.assertEqual(plan['diagnosis_request'], '兼容命令行程序\n沿用原有的资源查找规则。')
+        self.assertEqual(plan['diagnosis_delivery'], info['pr'])
+
+    def test_unavailable_executor_keeps_commit_without_a_score(self):
+        repo = repository()
+        event = native_pr_event('帮我评测当前 PR')
+        plan = {'action': 'evaluate', 'commit': SOLVED, 'task': TASK, 'pull_request': 9}
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, {'VE_STATE_DIR': tmp, 'VE_EXECUTOR': 'docker'}),
+              patch.object(runtime, 'resolve_plan', return_value=plan),
+              patch.object(runtime.executor, 'check_engine',
+                           side_effect=runtime.executor.EngineUnavailable('no engine')),
+              patch.object(runtime, 'Resources') as resources):
+            report = runtime.handle(event, event['body'], (repo, 7, 9, 'evaluate-agent'))
+            self.assertEqual(report['status'], 'incomplete')
+            self.assertEqual(report['error_code'], 'executor_unavailable')
+            self.assertEqual(report['commit'], SOLVED)
+            self.assertNotIn('passed', report)
+            self.assertEqual(report, json.loads(next(Path(tmp).rglob('reply.json')).read_text()))
+            resources.assert_not_called()
+            self.assertIn('no engine', report['summary'])
+            self.assertNotIn('0/0', report['summary'])
+            self.assertFalse(list(Path(tmp).rglob('*.zip')))
+
     def test_single_task_pr_pins_head_and_binds_reply(self):
         event = native_pr_event('/status')
         body = event['body']
@@ -215,7 +249,9 @@ class IssueTests(unittest.TestCase):
             plan = execute.call_args.args[1]
             self.assertEqual({'action': 'evaluate', 'task': TASK, 'task_commit': HEAD, 'commit': SOLVED,
                               'pull_request': 9, 'source_dir': None, 'prior': None, 'rounds': ROUND_LIMIT}, plan)
-            repo.api.assert_called_once_with('/pulls/9')
+            repo.api.assert_any_call('/pulls/9')
+            repo.attach_report.assert_not_called()
+            self.assertIn('全部通过', repo.reply.call_args.args[-1])
             repo.file.assert_called_once_with('task/manifest.json', HEAD, optional=True, limit=65536)
             self.assertEqual(9, repo.reply.call_args.args[0])
             result = ack.call_args.args[1]
@@ -233,6 +269,34 @@ class IssueTests(unittest.TestCase):
         head.update(sha=SOLVED, repo={'full_name': 'outside/fork'})
         with self.assertRaisesRegex(ValueError, '评测需要同仓'):
             resolve_source(repo, 9, body, requested_task=TASK, find_delivery=True)
+
+    def test_diagnosis_retry_preserves_score_and_reuses_event_receipt(self):
+        event = native_pr_event('/evaluate')
+        event['llm'] = dict(api_key='unused', base_url='https://example.invalid', model='stub')
+        target = (repository(), 7, 9, 'evaluate-agent')
+        plan = dict(action='evaluate', commit=SOLVED, task=TASK, pull_request=9)
+        summary = dict(status='scored', kind='programbench_evaluation', task=TASK,
+                       test_revision=runtime.LOCK['test_revision'], passed=9, total=10,
+                       failed_tests=[dict(id='xyz/suite.test_input', status='failure', message='output')])
+        finding = dict(cases=[1], category='实现缺陷', observation='行尾多出空格。', cause='写入了额外空格。',
+                       fix='检查行尾处理逻辑。', verify='比较每行结尾。')
+        responses = [runtime.diagnosis.ModelError('parse', 'invalid_json'), ({'findings': [finding]}, {})]
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'VE_STATE_DIR': tmp}),
+              patch.object(runtime, 'resolve_plan', return_value=plan),
+              patch.object(runtime, 'execute', return_value=summary) as execute,
+              patch.object(runtime.diagnosis, 'model_json', side_effect=responses) as model):
+            report = runtime.handle(event, event['body'], target)
+            self.assertEqual(report, runtime.handle(event, event['body'], target))
+            self.assertEqual(execute.call_count, 1)
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual((report['passed'], report['total']), (9, 10))
+            out = runtime.event_directory(7, 9, 40)
+            with ZipFile(out / 'failure-analysis.zip') as bundle:
+                diag = json.loads(bundle.read('failure-analysis.json'))['diagnosis']
+            self.assertEqual(diag['event_id'], 40)
+            self.assertEqual([a['code'] for a in diag['attempts']], ['invalid_json', 'ok'])
+            self.assertIn('AI 诊断与修复建议', report['summary'])
+            self.assertNotIn('invalid_json', report['summary'])
 
     def test_incomplete_evaluation_attaches_available_worker_logs_without_junit(self):
         repo = repository()
@@ -252,11 +316,15 @@ class IssueTests(unittest.TestCase):
                 self.assertEqual(b'worker stopped before creating JUnit\n', archive.read('logs/console.log'))
                 self.assertIn('logs/evaluation.json.gz', archive.namelist())
                 self.assertFalse(any(name.startswith('junit/') for name in archive.namelist()))
-            self.assertIn('构建和运行日志', runtime.issue_result(out, report['summary']))
+            message = runtime.issue_result(out, report['summary'])
+            self.assertIn('未完成原因', message)
+            self.assertNotIn('构建和运行日志', message)
+            self.assertNotIn('failure-analysis.zip', message)
+            self.assertIn('<!-- evaluate-feedback/v1 ', message)
 
     def test_register_advertises_the_native_task_contract(self):
         with (patch.dict(os.environ, {'DEVSTAR_AGENT_SCOPE_REPO_ID': '7'}),
-              patch.object(runtime.RUNTIME, 'register') as register):
+              patch.object(runtime.RUNTIME, 'register', return_value=None) as register):
             runtime.register()
         request = register.call_args.args[0]
         self.assertEqual('agent-task/v1', request['task_contract'])
@@ -372,6 +440,7 @@ class IssueTests(unittest.TestCase):
                 'DEVSTAR_TOKEN': 'instance-test-token', 'GITEA__TOKEN': 'other-test-token'}):
             with (patch.object(runtime.RUNTIME, 'platform_url', return_value=BASE),
                   patch('verification.runtime.Repository', return_value=repo),
+                  patch('verification.runtime.executor.check_engine', return_value='29.3.1') as preflight,
                   patch('verification.runtime.subprocess.run', side_effect=worker) as execute,
                   patch('verification.runtime.Resources') as resources,
                   patch('verification.runtime.prepare_official') as prepare):
@@ -382,6 +451,7 @@ class IssueTests(unittest.TestCase):
                 repo.default_head.return_value = OTHER
                 two = runtime.handle(event)
                 self.assertEqual(one, two)
+                preflight.assert_called_once_with()
                 self.assertEqual(1, execute.call_count)
                 self.assertEqual(1, prepare.call_count)
                 self.assertEqual(TASK, prepare.call_args.args[0])

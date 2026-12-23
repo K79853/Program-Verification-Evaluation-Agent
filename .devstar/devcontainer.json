@@ -5,8 +5,7 @@
   "containerUser": "root",
   "mounts": [
     "source=/var/run/docker.sock,target=/var/run/docker.sock,type=bind",
-    "source=program-verification-data,target=/opt/verification-data,type=volume",
-    "source=program-verification-state,target=/opt/verification-state,type=volume"
+    "source=program-verification-data,target=/opt/verification-data,type=volume"
   ],
   "containerEnv": {
     "VE_DATA_DIR": "/opt/verification-data/releases/1.2.5-5954a19",

@@ -18,13 +18,6 @@ ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 LABEL = 'verification.owner'
 
 
-def retention():
-    seconds = int(os.getenv('VE_RESOURCE_TTL_SECONDS', '86400'))
-    if seconds <= 0:
-        raise ValueError('VE_RESOURCE_TTL_SECONDS must be positive.')
-    return seconds
-
-
 def write(path, data):
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, sort_keys=True, indent=2) + '\n')
@@ -105,11 +98,33 @@ def cleanup_ephemeral(owner):
     return removed
 
 
+def setting(name, default):
+    try:
+        return max(0, int(os.getenv('VE_EVALUATE_CACHE_' + name, default)))
+    except ValueError:
+        return 0
+
+
+def settle(job, record, audit):
+    """One lease per repository, discussion and task. Never extend it for infrastructure errors."""
+    now = time.time()
+    summary = job.summary
+    owner = key(f'{job.out.parents[1].name}/{job.out.parent.name}/{job.task}')
+    ttl = setting('TTL', 3600)
+    passed = all_pass(summary)
+    audit.update(ttl_seconds=ttl, all_pass=passed)
+    failed = summary.get('status') == 'scored' and 0 <= summary.get('passed', 0) < summary.get('total', 0)
+    if not ttl or passed:
+        record['leases'].pop(owner, None)
+    elif (summary.get('kind') == 'programbench_evaluation' and '@sha256:' in job.ref
+          and (failed or summary.get('error_code') == 'compile_failed')):
+        record['leases'][owner] = now + ttl
+        record['used'] = now
+    return finish(job.folder, record, now)
+
+
 def reclaim(folder, record, now):
-    """Called only while the task lock is held. Failed deletes remain retryable."""
-    record['leases'] = {k: expiry for k, expiry in record['leases'].items() if expiry > now}
-    if record['leases']:
-        return {'state': 'retained', 'expires': max(record['leases'].values())}
+    """The exclusive lock covers temporary resources even while a lease is retained."""
     result = {'state': 'released'}
     for owner in list(record['pending']):
         cleanup_ephemeral(owner)
@@ -117,13 +132,28 @@ def reclaim(folder, record, now):
     if record.get('tag'):
         result['sdk_tag'] = remove_ref(record['tag'], record['image_id'])
         record.pop('tag')
+    cache = folder / 'cache'
+    record['leases'] = {k: end for k, end in record['leases'].items() if end > now}
+    if record['leases'] and setting('TTL', 3600):
+        # Allow only controller-verified inputs. In particular never keep the writable guest disk.
+        for path in cache.glob('*'):
+            if path.name in ('metadata', 'blobs', 'official.sqfs', 'image.json') and not path.is_symlink():
+                continue
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        size = sum(p.stat().st_size for p in cache.rglob('*') if p.is_file())
+        record['bytes'] = size + record.get('image_bytes', 0)
+        if record['bytes'] <= setting('MAX_BYTES', 8 << 30):
+            return dict(result, state='retained', expires=max(record['leases'].values()), cache_bytes=record['bytes'])
+    record['leases'].clear()
     if record.get('owned'):
         result['image'] = remove_ref(record['ref'], record['image_id'], original=True)
         if result['image'] == 'in-use':
             result['state'] = 'retry'
     else:
         result['image'] = 'preserved'
-    cache = folder / 'cache'
     if cache.exists():
         result['cache_bytes'] = sum(p.stat().st_size for p in cache.rglob('*') if p.is_file())
         shutil.rmtree(cache)
@@ -136,34 +166,61 @@ def finish(folder, record, now):
     try:
         result = reclaim(folder, record, now)
     except ERRORS as error:
+        record['dirty'] = True
         result = {'state': 'retry', 'error': type(error).__name__}
     if result['state'] == 'released':
         path.unlink(missing_ok=True)
     else:
         write(path, record)
-    write(folder / 'last-cleanup.json', {'time': now, **result})
     return result
 
 
-def sweep(data, now=None):
-    root = engine_root(data)
+def sweep_root(root, now=None):
+    """Expire abandoned jobs, then evict oldest idle entries within this engine's budget."""
+    now = time.time() if now is None else now
+    budget = setting('MAX_BYTES', 8 << 30)
+    idle = []
     for path in root.glob('*/state.json'):
         try:
             with locked(path.parent, wait=False) as acquired:
                 if not acquired or not path.exists():
                     continue
                 record = json.loads(path.read_text())
-                current = time.time() if now is None else now
-                if not record['leases'] or min(record['leases'].values()) <= current:
-                    finish(path.parent, record, current)
+                leases = record['leases']
+                if (not leases or min(leases.values()) <= now or record['pending']
+                        or record.get('dirty') or not setting('TTL', 3600)):
+                    record.pop('dirty', None)
+                    if finish(path.parent, record, now)['state'] != 'retained':
+                        continue
+                idle.append((record.get('used', 0), path, record))
+                budget -= record.get('bytes', 0)
         except ERRORS as error:
             print('Resource sweep deferred:', type(error).__name__, flush=True)
+    for _, path, record in sorted(idle):
+        if budget >= 0:
+            break
+        try:
+            with locked(path.parent, wait=False) as acquired:
+                if acquired and path.exists() and json.loads(path.read_text()) == record:
+                    record['leases'].clear()
+                    if finish(path.parent, record, now)['state'] == 'released':
+                        budget += record.get('bytes', 0)
+        except ERRORS as error:
+            print('Cache eviction deferred:', type(error).__name__, flush=True)
+
+
+def sweep(data, now=None):
+    sweep_root(engine_root(data), now)
 
 
 def janitor(data):
     while True:
         try:
-            sweep(data)
+            from .portable_image import expire
+            from .executor import backend
+            expire(data)
+            if backend() == 'docker':
+                sweep(data)
         except ERRORS as error:
             print('Resource sweep unavailable:', type(error).__name__, flush=True)
         time.sleep(60)
@@ -186,8 +243,6 @@ class Resources:
         self.owner = uuid.uuid4().hex
         self.summary = {}
         self.audit = {'task': task, 'ref': self.ref, 'owner': self.owner, 'release': LOCK}
-        self.client = key('/'.join(out.parent.parts[-2:]))  # repository ID + Issue/PR number
-        self.ttl = retention()
 
     def persist(self):
         write(self.folder / 'state.json', self.record)
@@ -211,6 +266,7 @@ class Resources:
             remove_ref(record['tag'], record['image_id'])
             record.pop('tag')
         record['image_id'] = image['Id']
+        record['image_bytes'] = image.get('Size', 0) if record['owned'] else 0
         self.audit.update(image_id=image['Id'], digests=image.get('RepoDigests'), owned=record['owned'])
         self.persist()
 
@@ -229,30 +285,21 @@ class Resources:
 
     @contextmanager
     def lease(self):
+        sweep_root(self.folder.parent)
         with locked(self.folder):
             path = self.folder / 'state.json'
             self.record = (json.loads(path.read_text()) if path.is_file()
                            else {'ref': self.ref, 'leases': {}, 'pending': [], 'owned': False})
             if self.record['ref'] != self.ref:
                 raise ValueError('Resource identity mismatch.')
-            self.record['leases'][self.client] = time.time() + self.ttl
-            self.audit.update(ttl_seconds=self.ttl, pulled=False, engine=self.folder.parent.name)
+            self.audit.update(pulled=False, engine=self.folder.parent.name)
             self.record['pending'].append(self.owner)
             self.persist()
             try:
                 self.prepare_image()
                 yield self
             finally:
-                now = time.time()
-                if all_pass(self.summary):
-                    self.record['leases'].pop(self.client, None)
-                else:
-                    self.record['leases'][self.client] = now + self.ttl
-                try:
-                    self.audit['recovered'] = cleanup_ephemeral(self.owner)
-                    self.record['pending'].remove(self.owner)
-                except ERRORS as error:
-                    self.audit['pending'] = type(error).__name__
                 self.audit['sdk_tag'] = self.record.get('tag')
-                self.audit['cleanup'] = finish(self.folder, self.record, now)
+                self.audit['cleanup'] = settle(self, self.record, self.audit)
                 write(self.out / 'resources.json', self.audit)
+        sweep_root(self.folder.parent)
